@@ -249,7 +249,7 @@ check_target() {
 	# No url, but it borrows from our store: ours, with a damaged config.
 	BORROWS=`head -n 1 "$GDIR/objects/info/alternates" 2>/dev/null` || BORROWS=
 	[ "$BORROWS" ] && [ "`abs_path "${BORROWS%/objects}" 2>/dev/null`" = "$REF_DIR" ] && return 0
-	has_refs "$GDIR" refs/ || [ "`find "$GDIR/objects" -type f ! -path '*/info/*' 2>/dev/null | head -n 1`" ] &&
+	has_refs "$GDIR" refs/ || [ "`find "$GDIR/objects" -name info -prune -o -type f -print 2>/dev/null | head -n 1`" ] &&
 		refuse "$GDIR has a history of its own and no origin"
 	return 0
 }

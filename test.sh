@@ -516,6 +516,7 @@ t "a submodule of our url" theirs checkout tree/module '
 	git -C tree/module config remote.origin.url "$URL"; git -C tree/module config core.worktree ../../../module'
 t "a bare repository as the checkout" theirs checkout bare :
 t "a checkout with staged work and no origin" theirs checkout own 'git init -q own; echo own > own/a; git -C own add a'
+t "  with its .git below a folder called info" theirs checkout own 'mkdir info; git init -q --separate-git-dir info/meta own; echo own > own/a; git -C own add a'
 t "a checkout with its own commit and no origin" theirs checkout own 'git clone -q bare own; git -C own remote remove origin'
 t "  with its .git in another place" theirs checkout own 'git clone -q --separate-git-dir gitdir bare own; git -C own remote remove origin; echo edited > own/a'
 t "a checkout with its own branches, on the objects of another" theirs checkout own 'git clone -qs tree own; git -C own remote remove origin'
