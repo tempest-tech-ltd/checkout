@@ -264,12 +264,14 @@ left_refspec() {
 t "a refspec left in the checkout does not hold back a later 'git fetch'" left_refspec
 
 borrows() {
-	ours; mv src/.git/objects/info/alternates .; [ -z "${1-}" ] || mv src src.old
+	ours; mv src/.git/objects/info/alternates .
+	case $1 in new) mv src src.old ;; torn) printf '%s\0%s\n' "$W/store" ".git/objects" > src/.git/objects/info/alternates ;; esac
 	run main; right main
 	[ -z "$(find src/.git/objects -type f ! -path '*/info/*')" ] || fail "the checkout has objects of its own"
 }
 t "a new checkout copies no objects" borrows new
-t "a checkout that lost its link to the store copies none either" borrows
+t "a checkout that lost its link to the store copies none either" borrows lost
+t "  nor one with a zero byte in that link" borrows torn
 
 # A power loss can empty the files that a run wrote last. A checkout without its
 # config is known by its link to the store, so an update leaves that file alone.

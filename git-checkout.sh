@@ -362,7 +362,7 @@ init_target_repo() {
 	# the caller moved is the caller's decision, not a mismatch. Not written
 	# when it is right: a power loss empties what was written last, and after a
 	# lost config this file is what shows that the checkout is ours.
-	[ "`cat .git/objects/info/alternates 2>/dev/null`" = "$REF_DIR/objects" ] ||
+	echo "$REF_DIR"/objects | cmp -s - .git/objects/info/alternates ||
 		echo "$REF_DIR"/objects > .git/objects/info/alternates
 	git config --unset-all http.extraHeader 2>/dev/null || true
 	untraced grant_token_config
