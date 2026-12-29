@@ -47,13 +47,28 @@ set_git_cfg() {
 	add_refspec '+refs/pull/*/merge:refs/remotes/origin/pull/*/merge'
 }
 
-guess_repo() {
-	GURL=$(git config --get remote.origin.url)
-	if [ "$URL" != "$GURL" ]; then
-		[ "$URL" ] && echo "Error: repo mismatch $URL vs $GURL" && exit 1
-		URL=$GURL
-	fi
-	set_git_cfg
+# The stored url may lack the '.git' this script appends, and on git-bash git
+# stores the windows spelling of a posix path - one directory, two strings.
+same_repo() {
+	SRA=${1%.git}
+	SRB=${2%.git}
+	[ "$SRA" = "$SRB" ] && return 0
+	case "$SRA$SRB" in *://* ) return 1 ;; esac
+	[ "$MSYSTEM" ] || return 1
+	command -v cygpath >/dev/null 2>&1 || return 1
+	SRA=`cygpath -m -- "$SRA" 2>/dev/null`
+	[ "$SRA" ] && [ "$SRA" = "`cygpath -m -- "$SRB" 2>/dev/null`" ]
+}
+
+refuse() {
+	echo "Error: $1" && exit 1
+}
+
+# The directory of another repository is not ours to change. Read from the file:
+# the repository may not open at all. No url counts as ours.
+check_url() {
+	GURL=`git config --file "$1/config" --get remote.origin.url 2>/dev/null` || return 0
+	[ -z "$GURL" ] || same_repo "$GURL" "$URL" || refuse "$1 belongs to $GURL, not $URL"
 }
 
 clone_ref_repo() {
@@ -68,7 +83,7 @@ clone_ref_repo() {
 
 update_ref_repo() {
 	cd "$REF_DIR"
-	guess_repo
+	set_git_cfg
 	gitm -c gc.auto=0 fetch --prune --prune-tags --tags --force
 	cd - > /dev/null
 }
@@ -89,7 +104,7 @@ update_target_repo() {
 	ABS_REF_DIR=$(abs_path "$REF_DIR")
 	SAVPWD=$PWD
 	cd "$TARGET_DIR"
-	guess_repo
+	set_git_cfg
 	if [ -s .git/objects/info/alternates ]; then
 		GREF_DIR=$(dirname `cat .git/objects/info/alternates`)
 		if [ "$ABS_REF_DIR" != "$GREF_DIR" ]; then
@@ -200,6 +215,10 @@ case "$GIT_FETCH_DELAY" in '' | *[!0-9]* ) ;; * ) FETCH_DELAY=$GIT_FETCH_DELAY ;
 [ -z "$URL" ] && echo Error: repo not defined && usage
 [ -z "$REF_DIR" ] && echo Error: reference dir required && usage
 [ "$TARGET_REF" ] && [ -z "$TARGET_DIR" ] && echo Error: --target-ref requires --target-dir && usage
+
+# Before the first write to either.
+check_url "$REF_DIR"
+[ "$TARGET_DIR" ] && check_url "$TARGET_DIR/.git"
 
 if [ -d "$REF_DIR" ]; then
 	update_ref_repo
