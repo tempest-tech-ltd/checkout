@@ -240,15 +240,17 @@ check_target() {
 	elif [ -d "$GDIR" ]; then
 		check_url "$GDIR"
 		check_links "$GDIR"
-		[ "$GURL" ] && return 0
-		# No url, but it borrows from our store: ours, with a damaged config.
-		BORROWS=`head -n 1 "$GDIR/objects/info/alternates" 2>/dev/null` || BORROWS=
-		[ "$BORROWS" ] && [ "`abs_path "${BORROWS%/objects}" 2>/dev/null`" = "$REF_DIR" ] && return 0
-		has_refs "$GDIR" refs/ || [ "`find "$GDIR/objects" -type f ! -path '*/info/*' 2>/dev/null | head -n 1`" ] &&
-			refuse "$GDIR has a history of its own and no origin"
 	elif [ -e "$TARGET_DIR/HEAD" ] && [ -d "$TARGET_DIR/objects" ] && [ -d "$TARGET_DIR/refs" ]; then
 		refuse "$TARGET_DIR is a bare repository"
+	else
+		return 0
 	fi
+	[ "$GURL" ] && return 0
+	# No url, but it borrows from our store: ours, with a damaged config.
+	BORROWS=`head -n 1 "$GDIR/objects/info/alternates" 2>/dev/null` || BORROWS=
+	[ "$BORROWS" ] && [ "`abs_path "${BORROWS%/objects}" 2>/dev/null`" = "$REF_DIR" ] && return 0
+	has_refs "$GDIR" refs/ || [ "`find "$GDIR/objects" -type f ! -path '*/info/*' 2>/dev/null | head -n 1`" ] &&
+		refuse "$GDIR has a history of its own and no origin"
 	return 0
 }
 

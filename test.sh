@@ -470,7 +470,7 @@ theirs() {
 	local STORE=store.git SRC=src as=$1 dir=theirs/$2; shift 2
 	ours; mkdir theirs; git clone -q origin.git theirs/tree; git clone -q --bare origin.git theirs/bare
 	echo edited > theirs/tree/a; cd theirs; eval "$1"; cd ..; advance
-	if [ $as = store ]; then STORE=$dir; else SRC=$dir STORE=none.git; fi
+	if [ $as = store ]; then STORE=$dir; else SRC=$dir; fi
 	untouched "theirs src" run main --clean; stopped
 }
 URL2=https://example.invalid/theirs.git
@@ -490,6 +490,7 @@ t "a submodule of our url" theirs checkout tree/module '
 t "a bare repository as the checkout" theirs checkout bare :
 t "a checkout with staged work and no origin" theirs checkout own 'git init -q own; echo own > own/a; git -C own add a'
 t "a checkout with its own commit and no origin" theirs checkout own 'git clone -q bare own; git -C own remote remove origin'
+t "  with its .git in another place" theirs checkout own 'git clone -q --separate-git-dir gitdir bare own; git -C own remote remove origin; echo edited > own/a'
 t "a checkout with its own branches, on the objects of another" theirs checkout own 'git clone -qs tree own; git -C own remote remove origin'
 t "a directory with nothing but a folder called objects, as the store" theirs store data 'mkdir -p data/objects; echo x > data/objects/x'
 t "a store with branches and no url" theirs store bare \
