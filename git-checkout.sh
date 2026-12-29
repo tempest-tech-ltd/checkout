@@ -3,7 +3,7 @@
 set -e
 
 usage() {
-	echo Usage: `basename $0` "[--repo REPO_URL] [--ref-dir DIR] [--target-dir DIR] [--target-ref GIT_REF] [--clean] [--debug]"
+	echo Usage: `basename $0` "--repo REPO_URL --ref-dir DIR [--target-dir DIR] [--target-ref GIT_REF] [--clean] [--debug]"
 	exit 1
 }
 
@@ -57,8 +57,6 @@ guess_repo() {
 }
 
 clone_ref_repo() {
-	[ -z "$URL" ] && echo Error: repo not defined && usage
-	[ -z "$REF_DIR" ] && echo Error: reference dir required to clone && usage
 	mkdir -p "$REF_DIR"
 	cd "$REF_DIR"
 	git init --bare
@@ -69,7 +67,6 @@ clone_ref_repo() {
 }
 
 update_ref_repo() {
-	[ -z "$REF_DIR" ] && echo Error: reference dir required to update && usage
 	cd "$REF_DIR"
 	guess_repo
 	gitm -c gc.auto=0 fetch --prune --prune-tags --tags --force
@@ -77,9 +74,6 @@ update_ref_repo() {
 }
 
 clone_target_repo() {
-	[ -z "$URL" ] && echo Error: repo not defined && usage
-	[ -z "$REF_DIR" ] && echo Error: reference dir required to clone && usage
-	[ -z "$TARGET_DIR" ] && echo Error: target dir required to clone && usage
 	ABS_REF_DIR=$(abs_path "$REF_DIR")
 	mkdir -p "$TARGET_DIR"
 	cd "$TARGET_DIR"
@@ -92,17 +86,14 @@ clone_target_repo() {
 }
 
 update_target_repo() {
-	[ -z "$TARGET_DIR" ] && echo Error: target dir required to update && usage
-	[ "$REF_DIR" ] && ABS_REF_DIR=$(abs_path "$REF_DIR")
+	ABS_REF_DIR=$(abs_path "$REF_DIR")
 	SAVPWD=$PWD
 	cd "$TARGET_DIR"
 	guess_repo
 	if [ -s .git/objects/info/alternates ]; then
 		GREF_DIR=$(dirname `cat .git/objects/info/alternates`)
 		if [ "$ABS_REF_DIR" != "$GREF_DIR" ]; then
-			[ "$REF_DIR" ] && echo Error: ref-dir mismatch $ABS_REF_DIR vs $GREF_DIR && exit 1
-			REF_DIR=$GREF_DIR
-			update_ref_repo
+			echo Error: ref-dir mismatch $ABS_REF_DIR vs $GREF_DIR && exit 1
 		fi
 	fi
 	gitm fetch --prune --prune-tags --tags --force --recurse-submodules=no
@@ -110,7 +101,6 @@ update_target_repo() {
 }
 
 clean() {
-	[ -z "$TARGET_DIR" ] && echo Error: target dir required to clean && usage
 	cd "$TARGET_DIR"
 
 	git merge --abort  >/dev/null 2>&1 || true
@@ -142,8 +132,6 @@ EOF
 }
 
 checkout() {
-	[ -z "$TARGET_DIR" ] && echo Error: target dir required to checkout && usage
-	[ -z "$TARGET_REF" ] && echo Error: target ref required to checkout && usage
 	cd "$TARGET_DIR"
 	if [ "$(git branch --remotes --list origin/$TARGET_REF)" ]; then
 		git checkout -B $TARGET_REF origin/$TARGET_REF
@@ -209,9 +197,11 @@ FETCH_DELAY=2
 case "$GIT_FETCH_RETRIES" in '' | *[!0-9]* ) ;; * ) FETCH_RETRIES=$GIT_FETCH_RETRIES ;; esac
 case "$GIT_FETCH_DELAY" in '' | *[!0-9]* ) ;; * ) FETCH_DELAY=$GIT_FETCH_DELAY ;; esac
 
-if [ -z "$REF_DIR" ]; then
-	:
-elif [ -d "$REF_DIR" ]; then
+[ -z "$URL" ] && echo Error: repo not defined && usage
+[ -z "$REF_DIR" ] && echo Error: reference dir required && usage
+[ "$TARGET_REF" ] && [ -z "$TARGET_DIR" ] && echo Error: --target-ref requires --target-dir && usage
+
+if [ -d "$REF_DIR" ]; then
 	update_ref_repo
 else
 	clone_ref_repo
