@@ -56,6 +56,16 @@ add_refspec() {
 	fi
 }
 
+# Runs a function in a shell of its own under 'set -e' and keeps its exit code.
+# Call attempt and repair_target as plain commands: behind 'if', '!', '&&' or
+# '||' the shell switches 'set -e' off in everything they run.
+attempt() {
+	set +e
+	( set -e; "$@" )
+	RESULT=$?
+	set -e
+}
+
 # 'git config', not 'git remote add': add fails on a remote section that has
 # no url. --replace-all on the fetch list: a negative refspec someone left
 # behind ('^refs/heads/main') survives --add and holds the checkout at an
@@ -176,6 +186,11 @@ same_repo() {
 	[ "$SRA" ] && [ "$SRA" = "`cygpath -m -- "$SRB" 2>/dev/null`" ]
 }
 
+# Nothing here runs two gits over one repo, so any lock found is a dead job's.
+clear_locks() {
+	find "$1" -name '*.lock' -type f -delete 2>/dev/null || true
+}
+
 refuse() {
 	echo "Error: $1" && exit 1
 }
@@ -205,6 +220,12 @@ update_ref_repo() {
 	clone_ref_repo
 }
 
+# The git dir is the .git of this directory and the work tree starts here: not
+# a repository further up the path, nor a work tree the config names.
+git_is_here() {
+	[ "`git rev-parse --git-dir --show-cdup`" = .git ]
+}
+
 clone_target_repo() {
 	# A dir with files but no .git is a repair, not a fresh clone.
 	[ -z "$(ls -A "$TARGET_DIR")" ] || echo "SELF-HEAL: target git-dir $TARGET_DIR"
@@ -215,8 +236,12 @@ clone_target_repo() {
 
 update_target_repo() {
 	cd "$TARGET_DIR"
-	# git would write through a symlink.
-	[ ! -d .git ] || [ -z "$(find .git -type l)" ] || refuse "a symlink in $TARGET_DIR/.git"
+	if [ -d .git ]; then
+		# git would write through a symlink.
+		[ -z "$(find .git -type l)" ] || refuse "a symlink in $TARGET_DIR/.git"
+		git_is_here || refuse "$TARGET_DIR/.git is not the repository of this directory"
+		clear_locks .git
+	fi
 	git init
 	set_git_cfg
 	# Rewritten every run: the file goes with the .git that held it, and a
@@ -224,6 +249,10 @@ update_target_repo() {
 	echo "$REF_DIR"/objects > .git/objects/info/alternates
 	git config --unset-all http.extraHeader 2>/dev/null || true
 	untraced grant_token_config
+	# A sparse checkout leaves tracked files unwritten at exit 0; a new .git has
+	# no patterns. The key alone, set for the whole machine, is harmless.
+	[ "`git config --bool core.sparseCheckout`" = true ] && [ -e .git/info/sparse-checkout ] &&
+		refuse "a sparse checkout in $TARGET_DIR"
 	# From the store, which has just been fetched: no second connection, and
 	# the same commits as there.
 	git fetch --prune --force --recurse-submodules=no "$REF_DIR" \
@@ -259,7 +288,8 @@ EOF
 	git submodule deinit --force --all
 	rm -fr .git/modules
 
-	[ "$(git status --porcelain --ignored)" ] && echo Clean failed && exit 1
+	LEFT=$(git status --porcelain --ignored)
+	[ "$LEFT" ] && echo Clean failed && exit 1
 	cd - > /dev/null
 }
 
@@ -362,6 +392,23 @@ checkout() {
 	cd - > /dev/null
 }
 
+target_steps() {
+	if [ -d "$TARGET_DIR/.git" ] && [ ! -L "$TARGET_DIR/.git" ]; then
+		update_target_repo
+	else
+		clone_target_repo
+	fi
+	[ "$CLEAN" ] && clean
+	[ -z "$TARGET_REF" ] || checkout
+}
+
+repair_target() {
+	# Nothing in a target's .git is worth saving - HEAD, branches and index come
+	# back from origin and the store; the work tree is not touched.
+	rm -rf "$TARGET_DIR/.git"
+	attempt target_steps
+	[ "$RESULT" = 0 ] || exit 1
+}
 
 [ $# -eq 0 ] && usage
 
@@ -447,12 +494,9 @@ if [ "$TARGET_REF" ]; then
 	cd - > /dev/null
 fi
 
-if [ -d "$TARGET_DIR/.git" ] && [ ! -L "$TARGET_DIR/.git" ]; then
-	update_target_repo
-else
-	clone_target_repo
+attempt target_steps
+if [ "$RESULT" != 0 ]; then
+	repair_target
 fi
-[ "$CLEAN" ] && clean
-[ "$TARGET_REF" ] && checkout
 
 exit 0
