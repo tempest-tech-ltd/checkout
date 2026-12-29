@@ -35,12 +35,13 @@ objects() { find "$1" -type f 2>/dev/null | wc -l | tr -d ' '; }
 # What a target holds itself, leaving out objects/info - where alternates live.
 own_objects() { find "$1" -type f 2>/dev/null | grep -v '/info/' | wc -l | tr -d ' '; }
 
-# Every file of origin's commit $2 is in directory $1 with its content.
+# Every file of commit $2 of origin (or of the repository $3) is in directory $1
+# with its content.
 holds() {
-	local files f
-	files=$(git -C "$T/origin.git" ls-tree -r --name-only "$2") && [ "$files" ] || return 1
+	local files f from=${3:-$T/origin.git}
+	files=$(git -C "$from" ls-tree -r --name-only "$2") && [ "$files" ] || return 1
 	for f in $files; do
-		[ "$(git -C "$T/origin.git" show "$2:$f")" = "$(cat "$1/$f" 2>/dev/null)" ] || return 1
+		[ "$(git -C "$from" show "$2:$f")" = "$(cat "$1/$f" 2>/dev/null)" ] || return 1
 	done
 }
 # Refused or repaired, either will do; exit 0 over other files will not.
@@ -60,7 +61,8 @@ refused() {
 # Every file and link under $1, .git included, for a directory that is not ours
 # to touch. $2 is a path inside it to leave out.
 snapshot() {
-	( cd "$1" && find . -path "./${2:-no-such-path}" -prune -o -type f -exec cksum {} + | sort -k3
+	( cd "$1" || exit 1
+	  find . -path "./${2:-no-such-path}" -prune -o -type f -exec cksum {} + | sort -k3
 	  find . -path "./${2:-no-such-path}" -prune -o -type l -print | sort | while read -r L; do echo "$L -> $(readlink "$L")"; done )
 }
 untouched() { [ "$3" = "$(snapshot "$2" "${4:-}")" ] && ok "$1" || bad "$1"; }
@@ -395,6 +397,199 @@ RUN "$W" --repo "$T/origin.git" --ref-dir refE.git --target-dir srcE --target-re
 never_wrong "a store without the root tree never empties a target at exit 0" "$W/srcE" torn
 RUN "$W" --repo "$T/origin.git" --ref-dir refE2.git --target-dir srcE2 --target-ref torn
 never_wrong "  nor passes an empty new target off as the commit" "$W/srcE2" torn
+
+# --- objects the store cannot hand out ------------------------------------
+# An origin of its own, small enough for a store with loose objects. 'side' is
+# on a tag only.
+S=$T/small.git; git -c init.defaultBranch=main init -q --bare "$S"
+git -c init.defaultBranch=main init -q "$T/smallseed"
+( cd "$T/smallseed"; git config user.email t@t; git config user.name t
+  mkdir sub; echo one > a; echo steady > sub/b; git add .; git commit -qm c1; git branch old
+  echo two > a; git commit -qam c2; echo three > a; git commit -qam c3
+  git checkout -q --detach; echo side > a; git commit -qam side; git tag -a -m side side; git checkout -q main
+  git push -q "$S" old main side )
+id() { git -C "$S" rev-parse "$1"; }
+SRUN() { GIT_FETCH_RETRIES=1 GIT_FETCH_DELAY=0 RUN "$W" --repo "$S" --ref-dir refX.git --target-dir srcX --target-ref "$@"; }
+rm -rf "$W/refX.git" "$W/srcX"; SRUN old;      rc_is "prep: a store with loose objects" 0
+is  "prep: all of them" 0 "$(find "$W/refX.git/objects" -name '*.pack' | wc -l | tr -d ' ')"
+echo KEEPME > "$W/srcX/untracked"
+mkdir "$T/pair"; cp -R "$W/refX.git" "$W/srcX" "$T/pair/"
+# pair <graph|-> <existing|fresh>: the two as they were, on 'old'
+pair() {
+	rm -rf "$W/refX.git" "$W/srcX"; cp -R "$T/pair/refX.git" "$W/"
+	[ "$1" = graph ] && git -C "$W/refX.git" commit-graph write --reachable 2>/dev/null
+	[ "$2" = fresh ] || cp -R "$T/pair/srcX" "$W/"
+}
+# hurt <missing|torn> <object id>
+hurt() {
+	local f; f=$W/refX.git/objects/$(echo "$2" | sed 's|^..|&/|'); chmod u+w "$f"
+	if [ "$1" = missing ]; then rm "$f"; else : > "$f"; fi
+}
+# healed <name> <commit>
+healed() {
+	[ "$RC" = 0 ] && [ "$(git -C "$W/srcX" rev-parse HEAD)" = "$(id "$2^{commit}")" ] && holds "$W/srcX" "$2" "$S" \
+	    && ok "$1" || bad "$1 (rc=$RC, or not the files of $2)"
+	[ "$WHO" = fresh ] || is "  the untracked file is still there" KEEPME "$(cat "$W/srcX/untracked" 2>/dev/null)"
+}
+sound() { git -C "$W/refX.git" fsck >/dev/null 2>&1 && ok "  the store is whole again" || bad "  the store is whole again"; }
+for WHO in existing fresh; do for GRAPH in - graph; do for HOW in missing torn; do
+	for WHAT in main:a main:sub/b 'main^{tree}' main; do
+		pair $GRAPH $WHO; hurt $HOW "$(id "$WHAT")"
+		SRUN main; healed "$HOW in the store: $WHAT ($WHO target, graph: $GRAPH)" main
+		[ "$HOW" = torn ] && [ "$WHO$WHAT" != existingmain:sub/b ] && sound
+	done
+	# A tag, and the commit only that tag leads to.
+	for WHAT in side 'side^{commit}'; do
+		pair $GRAPH $WHO; hurt $HOW "$(id "$WHAT")"
+		SRUN side; healed "$HOW in the store: $WHAT ($WHO target, graph: $GRAPH)" side
+		[ "$HOW" = torn ] && sound
+	done
+	# By id, a commit no ref names: the fetch does not miss it.
+	pair $GRAPH $WHO; hurt $HOW "$(id main~1)"
+	SRUN "$(id main~1)"; healed "$HOW in the store: the commit of a full id ($WHO target, graph: $GRAPH)" main~1
+	sound
+done; done; done
+# A fetch of some size keeps its pack, and dies on the torn object in its way.
+printf '[fetch]\n\tunpackLimit = 1\n' > "$T/packconfig"
+for WHO in existing fresh; do for GRAPH in - graph; do for WHAT in main:a 'main^{tree}' main side 'side^{commit}'; do
+	case $WHAT in side* ) NAME=side ;; * ) NAME=main ;; esac
+	pair $GRAPH $WHO; hurt torn "$(id "$WHAT")"
+	GIT_CONFIG_GLOBAL=$T/packconfig SRUN $NAME
+	healed "torn in the store, fetched as a pack: $WHAT ($WHO target, graph: $GRAPH)" $NAME; sound
+done; done; done
+WHO=existing
+pair graph $WHO; hurt torn "$(id main~1)"
+SRUN "$(id main~1 | cut -c1-10)";             healed "torn in the store: the commit of a short id" main~1
+
+# A git that gives up on the torn object while it fetches into the checkout,
+# which then has no ref to ask the store about.
+pair - $WHO; hurt torn "$(id main:a)"
+shim git <<-EOF
+	case "\$PWD \$*" in */srcX" "*" fetch "* ) [ -z "\$(find '$W/refX.git/objects' -type f -empty)" ] || exit 128 ;; esac
+EOF
+GIT_FETCH_RETRIES=1 SHIMMED "$W" --repo "$S" --ref-dir refX.git --target-dir srcX --target-ref main
+healed "a fetch into the checkout that dies on the store's object" main; sound; unshim
+
+# An id that nothing on origin leads to is a wrong request.
+pair - $WHO; touch "$W/srcX/.git/marker"
+for ID in 1234567890123456789012345678901234567890 "$(id main:a)" "$(id 'main^{tree}')"; do
+	BEFORE=$(state "$W/srcX"); STORE=$(ls -di "$W/refX.git")
+	SRUN "$ID" --clean
+	refused "an id that is no commit of origin's costs no file" "$W/srcX" "$BEFORE"
+	[ -e "$W/srcX/.git/marker" ] && [ "$STORE" = "$(ls -di "$W/refX.git")" ] && ok "  no .git and no store" || bad "  no .git and no store"
+done
+
+# One new store in a run, whatever happens to it.
+pair - $WHO; printf '[' > "$W/refX.git/config"; rm -f "$T/swaps"
+F=objects/$(id main:a | sed 's|^..|&/|')
+shim mv <<-EOF
+	case "\$1" in */new) '$(command -v mv)' "\$@" && echo x >> "$T/swaps"
+		cd "\$2" && for P in objects/pack/*.pack; do [ -f "\$P" ] && mv "\$P" . && git unpack-objects -q < "\${P##*/}"; done
+		chmod u+w $F; : > $F; exit 0 ;; esac
+EOF
+GIT_FETCH_RETRIES=1 SHIMMED "$W" --repo "$S" --ref-dir refX.git --target-dir srcX --target-ref main
+[ "$RC" != 0 ] && ok "a store damaged again after a new clone stops the run" || bad "a store damaged again after a new clone stops the run"
+is  "  after one clone" 1 "$(wc -l < "$T/swaps" | tr -d ' ')"
+is  "  and the checkout is not emptied" KEEPME "$(cat "$W/srcX/untracked" 2>/dev/null)"
+unshim; SRUN main;                            healed "  the next run repairs both" main
+
+# --- a repair works on data it has, for the commit it began with ----------
+# The filter fails every checkout, and does something to the origin first. It
+# stands for any failure on this machine between two fetches.
+printf 'a filter=jam\n' > "$T/attributes"
+printf '[core]\n\tattributesFile = %s\n[filter "jam"]\n\trequired = true\n\tsmudge = "%s"\n' "$T/attributes" "$T/jam" > "$T/jamconfig"
+JAMMED() { printf '#!/bin/sh\n%s\nexit 1\n' "$1" > "$T/jam"; chmod +x "$T/jam"; shift; GIT_CONFIG_GLOBAL=$T/jamconfig SRUN main "$@"; }
+kept_files() {
+	[ "$RC" != 0 ] && ok "$1 stops the run" || bad "$1 stops the run (rc=$RC)"
+	is  "  and the untracked file is still there" KEEPME "$(cat "$W/srcX/untracked" 2>/dev/null)"
+}
+MAIN=$(id main)
+pair - existing; JAMMED "[ ! -d '$S' ] || mv '$S' '$S.away'"
+kept_files "an origin that goes away between the attempts"; mv "$S.away" "$S"
+pair - existing; JAMMED "git --git-dir='$S' update-ref refs/heads/main refs/heads/old"
+kept_files "a ref that moves between the attempts"; git -C "$S" update-ref refs/heads/main "$MAIN"
+pair - existing; JAMMED "git --git-dir='$S' update-ref -d refs/heads/main"
+kept_files "a ref that is deleted between the attempts"; git -C "$S" update-ref refs/heads/main "$MAIN"
+pair - existing; JAMMED "git --git-dir='$S' update-ref -d refs/heads/main; git --git-dir='$S' update-ref refs/tags/main refs/heads/old"
+kept_files "a branch that gives way to a tag of its name"; git -C "$S" update-ref refs/heads/main "$MAIN"; git -C "$S" update-ref -d refs/tags/main
+# The third attempt, after the swap: the ref moves while the store is cloned.
+pair - existing; hurt torn "$(id main:a)"
+shim mv <<-EOF
+	case "\$1" in */new) git --git-dir="$S" update-ref refs/heads/main refs/heads/old ;; esac
+EOF
+GIT_FETCH_RETRIES=1 SHIMMED "$W" --repo "$S" --ref-dir refX.git --target-dir srcX --target-ref main
+kept_files "a ref that moves during the swap"; git -C "$S" update-ref refs/heads/main "$MAIN"
+# The same for a commit that did not read before the swap.
+pair graph existing; hurt torn "$(id 'side^{commit}')"; SIDE=$(id side)
+shim mv <<-EOF
+	case "\$1" in */new) git --git-dir="$S" update-ref refs/tags/side refs/heads/old ;; esac
+EOF
+GIT_FETCH_RETRIES=1 SHIMMED "$W" --repo "$S" --ref-dir refX.git --target-dir srcX --target-ref side
+kept_files "a tag that moves during the swap"; git -C "$S" update-ref refs/tags/side "$SIDE"
+unshim
+pair - existing; hurt torn "$(id main:a)"; BEFORE=$(snapshot "$W/refX.git")
+shim mktemp <<-EOF
+	'$(command -v mv)' "$S" "$S.away"
+EOF
+GIT_FETCH_RETRIES=1 SHIMMED "$W" --repo "$S" --ref-dir refX.git --target-dir srcX --target-ref main
+kept_files "an origin that goes away before the swap"; mv "$S.away" "$S"
+untouched "  the store is as it was" "$W/refX.git" "$BEFORE"
+unshim
+# With the origin in place the same failure costs the directory, and is cured.
+pair - existing; rm -f "$T/count"
+printf '#!/bin/sh\necho x >> "%s"\n[ "$(wc -l < "%s")" -gt 2 ] && exec cat\nexit 1\n' "$T/count" "$T/count" > "$T/jam"
+GIT_CONFIG_GLOBAL=$T/jamconfig SRUN main;     WHO=fresh; healed "a failure on this machine that a new .git does not cure" main
+[ -e "$W/srcX/untracked" ] && bad "  empties the directory" || ok "  empties the directory"
+# A ref younger than the store's fetch: that the store lacks it is no damage.
+pair - existing; rm -f "$T/count"; STORE=$(ls -di "$W/refX.git")
+shim git <<-EOF
+	case "\$PWD \$*" in */srcX" "*" fetch "* ) '$(command -v git)' --git-dir="$S" update-ref refs/heads/late refs/heads/main ;; esac
+EOF
+GIT_CONFIG_GLOBAL=$T/jamconfig GIT_FETCH_RETRIES=1 SHIMMED "$W" --repo "$S" --ref-dir refX.git --target-dir srcX --target-ref late
+healed "a ref the store does not have yet" late
+is  "  costs no store" "$STORE" "$(ls -di "$W/refX.git")"
+unshim; git -C "$S" update-ref -d refs/heads/late
+
+# Killed inside the removal of a .git: what is left must still be known as ours.
+pair - existing; WHO=existing; echo broken > "$W/srcX/.git/index"
+( cd "$W/srcX" && echo own | git hash-object -w --stdin >/dev/null )
+# Whatever this call removes, the refs are what it does not get to.
+shim rm <<-EOF
+	for A in "\$@"; do
+		case "\$A" in
+			.git ) [ -e .git/HEAD ] || continue; '$(command -v rm)' -rf .git/config .git/objects ;;
+			.git/refs ) ;;
+			.git/* ) '$(command -v rm)' -rf "\$A" ;;
+			* ) continue ;;
+		esac
+		DONE=1
+	done
+	[ "\$DONE" ] && kill -9 \$(cat "$T/pid") \$PPID && exit 1
+EOF
+SHIMMED "$W" --repo "$S" --ref-dir refX.git --target-dir srcX --target-ref main
+[ "$RC" != 0 ] && ok "prep: a job killed while it removes a .git" || bad "prep: a job killed while it removes a .git"
+unshim; SRUN main;                            healed "  the next run finishes the repair" main
+
+# --- a sparse checkout ----------------------------------------------------
+for CLEANARG in "" --clean; do
+	pair - existing; git -C "$W/srcX" update-index -q --refresh; git -C "$W/srcX" sparse-checkout set --no-cone /a
+	[ -e "$W/srcX/sub/b" ] && bad "prep: a tracked file is left out" || ok "prep: a tracked file is left out"
+	[ "$CLEANARG" ] && WHO=fresh || WHO=existing
+	SRUN main $CLEANARG;                  healed "a sparse checkout${CLEANARG:+ with $CLEANARG}" main
+done
+WHO=existing
+pair - existing; git -C "$W/srcX" sparse-checkout set --no-cone /a; git -C "$W/srcX" sparse-checkout disable
+[ -e "$W/srcX/.git/info/sparse-checkout" ] && ok "prep: the patterns stay" || bad "prep: the patterns stay"
+touch "$W/srcX/.git/marker"
+SRUN main;                                    healed "a sparse checkout that was switched off" main
+[ -e "$W/srcX/.git/marker" ] && ok "  is not rebuilt" || bad "  is not rebuilt"
+printf '[core]\n\tsparseCheckout = true\n' > "$T/sparseconfig"
+for WHO in existing fresh; do
+	pair - $WHO; [ $WHO = fresh ] || touch "$W/srcX/.git/marker"
+	GIT_CONFIG_GLOBAL=$T/sparseconfig SRUN main; healed "sparseCheckout set for the whole machine, no patterns ($WHO target)" main
+	[ $WHO = fresh ] || [ -e "$W/srcX/.git/marker" ] && ok "  rebuilds nothing" || bad "  rebuilds nothing"
+	hasnt "  heals nothing" "$HEAL"
+done
 
 # --- caller mistakes are not damage --------------------------------------
 git -C "$W/src" checkout -q -b local-work 2>/dev/null
@@ -998,6 +1193,26 @@ rc_is "the next run, with no token at all" 0
 is  "  takes the last one out of the target config" "" \
     "$(git config --file "$W/srcK/.git/config" --get http.extraHeader || true)"
 
+# The store a repair clones needs the token too, and nothing around it does.
+printf '[url "%s"]\n\tinsteadOf = https://example.invalid/small.git\n' "$S" > "$T/gitconfig"
+rm -rf "$W/refX.git" "$W/srcX" "$T/sent"
+for REF in old main; do
+	[ $REF = old ] || { hurt torn "$(id main:a)"
+		shim git <<-EOF
+			case "\$PWD \$*" in */new" "*" fetch "* ) echo "\${GIT_CONFIG_VALUE_0:-}" >> "$T/sent" ;; esac
+		EOF
+		shim mv <<-EOF
+			echo "moved with \${GIT_CONFIG_VALUE_0:-nothing}" >> "$T/sent"
+		EOF
+	}
+	GIT_CONFIG_GLOBAL=$T/gitconfig GITHUB_TOKEN=ghs_TOKENVALUE GIT_FETCH_RETRIES=1 SHIMMED "$W" \
+	    --repo https://example.invalid/small.git --ref-dir refX.git --target-dir srcX --target-ref $REF
+	WHO=fresh; healed "a run with a token for $REF" $REF
+done
+unshim
+is  "  the new store is fetched with the token, and moved without" "$WANT_HDR|moved with nothing|moved with nothing" "$(paste -sd'|' "$T/sent")"
+is  "  which is not in its config" "" "$(git config --file "$W/refX.git/config" --get http.extraHeader || true)"
+
 # --- a checkout the next steps can push from ----------------------------
 ( cd "$T/seed" && git checkout -qb pushable && echo p > a && git commit -qam p &&
   git push -q "$T/origin.git" pushable && git checkout -q main )
@@ -1029,20 +1244,47 @@ if [ "$HAVE_PERM" ]; then
 	rc_is "prep: a target to jam" 0
 	mkdir -p "$W/srcJ/junk/sub"; echo x > "$W/srcJ/junk/sub/f"; chmod a-w "$W/srcJ/junk/sub"
 	RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcJ --target-ref main --clean
-	rc_is "untracked debris that clean cannot remove" 1
+	rc_is "untracked debris that clean cannot remove" 0
 	is  "  rebuilds the git dir once, and no more" 1 "$(echo "$OUT" | grep -c "$TARGET_HEAL")"
-	is  "  the debris is left where it is" x "$(cat "$W/srcJ/junk/sub/f" 2>/dev/null)"
-	chmod u+w "$W/srcJ/junk/sub"; rm -rf "$W/srcJ"
-	rm -rf "$W/srcJ2"
-	RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcJ2 --target-ref main
-	rc_is "prep: another target to jam" 0
-	mkdir -p "$W/srcJ2/junk/sub"; echo x > "$W/srcJ2/junk/sub/f"; chmod a-w "$W/srcJ2/junk/sub"
-	rm -rf "$W/srcJ2/.git"
-	RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcJ2 --target-ref main --clean
-	rc_is "the same debris in a slot that lost its .git" 1
+	[ -e "$W/srcJ/junk" ] && bad "  goes with all else in the directory" || ok "  goes with all else in the directory"
+	updated "  and the ref is checked out" "$W/srcJ"
+	mkdir -p "$W/srcJ/junk/sub"; echo x > "$W/srcJ/junk/sub/f"; chmod a-w "$W/srcJ/junk/sub"
+	echo dirty > "$W/srcJ/a"
+	RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcJ --target-ref main
+	updated "without --clean the same debris is in nobody's way" "$W/srcJ"
+	is  "  and stays" x "$(cat "$W/srcJ/junk/sub/f" 2>/dev/null)"
+	rm -rf "$W/srcJ/.git" "$W/srcJ/a"
+	RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcJ --target-ref main --clean
+	updated "the same debris in a slot that lost its .git" "$W/srcJ"
 	is  "  rebuilds the git dir once, and no more" 1 "$(echo "$OUT" | grep -c "$TARGET_HEAL")"
-	is  "  the debris is left where it is" x "$(cat "$W/srcJ2/junk/sub/f" 2>/dev/null)"
-	chmod u+w "$W/srcJ2/junk/sub"; rm -rf "$W/srcJ2"
+	[ -e "$W/srcJ/junk" ] && bad "  goes too" || ok "  goes too"
+
+	# Something in the place of a tracked file that checkout cannot remove.
+	jam() { rm -rf "$W/srcJ/a"; mkdir -p "$W/srcJ/a/sub"; echo x > "$W/srcJ/a/sub/f"; chmod a-w "$W/srcJ/a/sub"; echo KEEPME > "$W/srcJ/untracked"; }
+	jam; echo linked > "$T/outside"; chmod 400 "$T/outside"
+	chmod u+w "$W/srcJ/a/sub"; ln "$T/outside" "$W/srcJ/a/sub/hardlink"; chmod a-w "$W/srcJ/a/sub"
+	RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcJ --target-ref main
+	updated "a tracked path that is blocked costs the directory, without --clean as well" "$W/srcJ"
+	is  "  a file that is linked from elsewhere keeps its mode" "-r--------" "$(ls -l "$T/outside" | cut -c1-10)"
+
+	jam; git -C "$W/srcJ" worktree add -q -b linkedJ "$W/linkedJ"; echo EDITED > "$W/linkedJ/a"
+	BEFORE=$(snapshot "$W/linkedJ")
+	RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcJ --target-ref main
+	[ "$RC" != 0 ] && ok "the same with a linked worktree stops" || bad "the same with a linked worktree stops"
+	is  "  and empties nothing" "x KEEPME" "$(echo $(cat "$W/srcJ/a/sub/f" "$W/srcJ/untracked"))"
+	untouched "  the worktree keeps its files" "$W/linkedJ" "$BEFORE"
+	is  "  and its branch" "$(git -C "$W/srcJ" rev-parse linkedJ 2>&1)" "$(git -C "$W/linkedJ" rev-parse HEAD 2>&1)"
+	rm -rf "$W/linkedJ"
+
+	# Killed while it empties the directory.
+	shim rm <<-EOF
+		case "\$*" in *srcJ/untracked*) kill -9 \$(cat "$T/pid") \$PPID; exit 1 ;; esac
+	EOF
+	SHIMMED "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcJ --target-ref main
+	[ "$RC" != 0 ] && [ ! -e "$W/srcJ/.git" ] && ok "prep: a job killed while it empties the directory" || bad "prep: a job killed while it empties the directory"
+	unshim
+	RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcJ --target-ref main
+	updated "  the next run finishes the repair" "$W/srcJ"
 else
 	skip "untracked debris that clean cannot remove (deletes are not blocked here)"
 fi
@@ -1062,6 +1304,6 @@ if [ "$SKIP" -gt 0 ]; then
 else
     echo "$PASS passed, $FAIL failed"
 fi
-rm -rf "$T"
+chmod -R u+rwX "$T" 2>/dev/null; rm -rf "$T"
 # Not $FAIL itself: exit codes wrap at 256, so 256 failures would read as 0.
 exit $((FAIL > 0))

@@ -266,11 +266,13 @@ reclone_store() {
 	fi
 	echo "SELF-HEAL: store reclone $REF_DIR"
 	rm -rf "$SWAP" || true
+	SWAPPED=1
 }
 
 ref_repo() {
 	SAVED_PWD=$PWD
 	REINIT=
+	SWAPPED=
 	if [ -d "$REF_DIR/objects" ] || [ -d "$REF_DIR/refs" ]; then
 		[ "`git -C "$REF_DIR" rev-parse --is-bare-repository 2>/dev/null`" = true ] || REINIT=1
 	fi
@@ -300,6 +302,9 @@ drop_git_dir() {
 		[ -f "$LINK" ] && ( cd "${LINK%/gitdir}" && [ -e "`cat gitdir`" ] ) &&
 			refuse "$TARGET_DIR/.git needs a repair, but `cat "$LINK"` still uses it"
 	done
+	# The config goes last: the url in it is how the next run knows for ours
+	# what a killed one left.
+	[ ! -d .git ] || find .git -mindepth 1 -maxdepth 1 ! -name config -exec rm -rf {} +
 	rm -rf .git
 	REBUILT=1
 }
@@ -373,8 +378,11 @@ is_pull() {
 }
 
 # Only origin says what a name means: 'git checkout X' would take a local
-# branch left by an earlier run after X was deleted upstream.
+# branch left by an earlier run after X was deleted upstream. VALUE is the id
+# the name stands for, known also where the object behind it does not read; then
+# this returns 1. A wrong request ends the run.
 resolve_ref() {
+	VALUE=
 	# A full ref is that ref or nothing: a branch deleted before a rerun must
 	# not become the tag of its name. A plain pull/N/merge is a pull request
 	# too. Any other plain name is a branch, then a tag, then an id.
@@ -394,11 +402,11 @@ resolve_ref() {
 			refs/* ) BRANCH= TAG= ;;
 		esac
 	fi
-	if [ "$BRANCH" ] && git show-ref --verify --quiet "refs/remotes/origin/$BRANCH"; then
+	if [ "$BRANCH" ] && VALUE=`git show-ref --verify --hash "refs/remotes/origin/$BRANCH" 2>/dev/null`; then
 		RESOLVED=refs/remotes/origin/$BRANCH
 		return 0
 	fi
-	if [ "$TAG" ] && git show-ref --verify --quiet "refs/tags/$TAG"; then
+	if [ "$TAG" ] && VALUE=`git show-ref --verify --hash "refs/tags/$TAG" 2>/dev/null`; then
 		RESOLVED=refs/tags/$TAG
 		# A tag can name a blob or a tree, and that is a wrong request. A tag
 		# whose object cannot be read is damage, and goes to the repair.
@@ -417,10 +425,14 @@ resolve_ref() {
 			for SPEC in "$TARGET_REF^{commit}" "$TARGET_REF"; do
 				ID=`git rev-parse --verify --quiet "$SPEC"` || ID=
 				case "$ID" in "$LOWER"* )
+					VALUE=$ID
 					RESOLVED=`git rev-parse --verify --quiet "$ID^{commit}"` &&
 						[ "$RESOLVED" ] && return 0 ;;
 				esac
-			done ;;
+			done
+			# No commit to read. If origin leads to this id it is damage;
+			# the walk lists the id, or names it as what stopped it.
+			[ "$VALUE" ] && git rev-list --remotes --tags 2>&1 | grep -q "$VALUE" && return 1 ;;
 	esac
 	echo "Error: target ref does not exist: $TARGET_REF" && exit 1
 }
@@ -442,23 +454,81 @@ checkout() {
 	# checkout returns 0 on an older commit. Peeled: an annotated tag is an
 	# object of its own.
 	HAVE=`git rev-parse HEAD` || return 1
-	WANT=`git rev-parse "$RESOLVED^{commit}"` || return 1
+	WANT=`git rev-parse "$EXPECTED^{commit}"` || return 1
 	[ "$HAVE" = "$WANT" ] && return 0
 	echo "Error: HEAD is $HAVE, expected $WANT"
 	return 1
 }
 
+# EXPECTED is what the ref was when this run first saw it, and a repair works
+# for that commit only. LOCAL: this attempt fetched and found the same, so what
+# fails after that is on this machine.
 target_steps() {
+	LOCAL=
 	fetch_origin || return 1
 	# Before clean: a typo in 'ref:' must not cost the caller their build dir.
 	if [ "$TARGET_REF" ]; then
-		resolve_ref || return 1
+		READS=1
+		resolve_ref || READS=
+		EXPECTED=${EXPECTED:-$VALUE}
+		[ "$VALUE" = "$EXPECTED" ] || refuse "$TARGET_REF moved from $EXPECTED to $VALUE during this run"
+		LOCAL=1
+		[ "$READS" ] || return 1
 	fi
+	# A sparse checkout leaves tracked files unwritten at exit 0; a new .git has
+	# no patterns. The key alone, set for the whole machine, is harmless.
+	[ "`git config --bool core.sparseCheckout`" = true ] && [ -e .git/info/sparse-checkout ] && return 1
 	if [ "$CLEAN" ]; then
 		clean || return 1
 	fi
 	[ "$TARGET_REF" ] && { checkout || return 1; }
 	return 0
+}
+
+# Can the store not hand out the wanted commit? Read in the store itself, which
+# was fetched in this run: the target may not have got as far as its refs. A
+# torn blob is an 'error:' line at exit 0. Only after a failure: 18 seconds on a
+# Chromium tree.
+store_damaged() {
+	(
+		LC_ALL=C
+		export LC_ALL
+		cd "$REF_DIR" || exit 1
+		resolve_ref || exit 0
+		BAD=`git rev-list --objects --verify-objects --no-walk "$RESOLVED" 2>&1 >/dev/null` || exit 0
+		printf '%s\n' "$BAD" | grep -q '^error:'
+	) >/dev/null
+}
+
+# The repairs, the cheapest first, each done once in a run and followed by the
+# same steps.
+repair_target() {
+	# A target's .git is references into the store's objects; after a store
+	# reclone they can point at nothing, and fetch, clean and checkout fail
+	# against a healthy store - on this run and on every next one.
+	if [ -z "$REBUILT" ]; then
+		drop_git_dir
+		init_target_repo
+		target_steps && return 0
+	fi
+	if store_damaged; then
+		[ "$SWAPPED" ] && refuse "$REF_DIR is damaged again after a new clone"
+		reclone_store
+		target_steps && return 0
+	fi
+	# What is left sits in the work tree, unless the last attempt got no data.
+	[ "$LOCAL" ] || exit 1
+	echo "SELF-HEAL: target reclone $TARGET_DIR"
+	# .git first: files without one are what the next run repairs if this one
+	# is killed here. The directory stays, it can be a mount point.
+	drop_git_dir
+	find "$TARGET_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+	# Left are directories without write permission. Not chmod -R: a file can
+	# be a hard link to somebody's.
+	find "$TARGET_DIR" -mindepth 1 -type d -exec chmod u+rwx {} \; || true
+	find "$TARGET_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} + || true
+	init_target_repo
+	target_steps || exit 1
 }
 
 target_repo() {
@@ -468,17 +538,9 @@ target_repo() {
 	# commands below would move; -d follows it. Only the link goes.
 	[ -L .git ] && rm -f .git
 	REBUILT=
+	EXPECTED=
 	init_target_repo
-	if ! target_steps; then
-		# The one repeat: a target's .git is references into the store's
-		# objects; after a store reclone they can point at nothing, and
-		# fetch, clean and checkout fail against a healthy store - on this
-		# run and on every next one.
-		[ "$REBUILT" ] && exit 1
-		drop_git_dir
-		init_target_repo
-		target_steps || exit 1
-	fi
+	target_steps || repair_target
 	cd "$SAVED_PWD"
 }
 
