@@ -437,7 +437,9 @@ killed() {
 		  program git "[ \$N -lt $n ] || { [ \$N != $n ] || kill -9 \$(cat '$W/pid') \$PPID; exit 1; }; exec '$(command -v git)' \"\$@\""
 		  run main
 		  [ "$(cat bin/git.n)" -ge "$n" ] || touch ../done
-		  mv bin bin.old; untouched "store.git.new store.git.old" run main; right main; kept )
+		  # Windows moves no directory while a program from it still ends.
+		  for _ in 1 2 3 4 5 6 7 8 9 10; do mv bin bin.old && break; sleep 1; done
+		  untouched "store.git.new store.git.old" run main; right main; kept )
 		n=$((n + 8))
 	done
 }
