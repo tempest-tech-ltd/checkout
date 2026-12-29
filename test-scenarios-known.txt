@@ -1,0 +1,6 @@
+# The cases of test-scenarios.sh that git-checkout.sh fails by decision: the
+# name, a space, the reason. test-scenarios-run.sh turns red when any other
+# case fails, and when one of these passes.
+held-skip Not supported: a tracked file marked with 'git update-index --skip-worktree', without a sparse checkout. The run ends with exit 0, and the file can be missing.
+metadata-target-refs The case wants a repair. A symlink in place of .git/refs in the checkout leads into another repository, so the script refuses and writes nothing.
+metadata-store-refs The case wants a repair. A symlink in place of refs in the store leads into another repository, so the script refuses and writes nothing.
