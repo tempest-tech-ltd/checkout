@@ -63,10 +63,6 @@ add_refspec() {
 set_git_cfg() {
 	git config --replace-all remote.origin.url "$URL"
 	git config --replace-all remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
-	if [ "$URL" = "https://${URL#https://}" ] && [ "$GITHUB_TOKEN" ]; then
-		CREDS=$(echo -n "x-access-token:$GITHUB_TOKEN" | base64 | tr -d '\n')
-		git config http.extraHeader "Authorization: basic $CREDS"
-	fi
 	add_refspec '+refs/pull/*/head:refs/remotes/origin/pull/*/head'
 	add_refspec '+refs/pull/*/merge:refs/remotes/origin/pull/*/merge'
 }
@@ -78,13 +74,57 @@ set_git_cfg() {
 # --prune-tags once a refspec is on the command line. The last one marks a
 # branch named like a pull ref: both land on origin/pull/N/merge, and only the
 # mark tells them apart (see resolve_ref).
-fetch_origin() {
+# In a shell of its own: the token leaves the environment with it.
+fetch_origin() (
+	untraced grant_token_env
 	gitm "$@" fetch --prune --force --recurse-submodules=no origin \
 		'+refs/heads/*:refs/remotes/origin/*' \
 		'+refs/tags/*:refs/tags/*' \
 		'+refs/pull/*/head:refs/remotes/origin/pull/*/head' \
 		'+refs/pull/*/merge:refs/remotes/origin/pull/*/merge' \
 		'+refs/heads/pull/*:refs/checkout/heads/pull/*'
+)
+
+# Runs a function that handles the token without its trace.
+untraced() {
+	case $- in *x* ) ;; * ) "$@"; return ;; esac
+	set +x
+	"$@"
+	set -- $?
+	set -x
+	return $1
+}
+
+# Git starts filters and other programs of the machine, and they inherit what
+# is exported. The unset comes first: a variable the caller exported stays
+# exported when it gets a new value.
+take_token() {
+	unset CHECKOUT_TOKEN
+	CHECKOUT_TOKEN=$GITHUB_TOKEN
+	unset GITHUB_TOKEN
+}
+
+creds() {
+	echo -n "x-access-token:$CHECKOUT_TOKEN" | base64 | tr -d '\n'
+}
+
+# The store is shared by every job on the runner, so its token lives in the
+# environment for the fetch only; the target keeps one in its config.
+grant_token_env() {
+	if [ "$URL" = "https://${URL#https://}" ] && [ "$CHECKOUT_TOKEN" ]; then
+		GIT_CONFIG_COUNT=1
+		GIT_CONFIG_KEY_0=http.extraHeader
+		GIT_CONFIG_VALUE_0="Authorization: basic `creds`"
+		export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+	fi
+}
+
+# So that later steps of the job can push, as actions/checkout does with
+# persist-credentials.
+grant_token_config() {
+	if [ "$URL" = "https://${URL#https://}" ] && [ "$CHECKOUT_TOKEN" ]; then
+		git config --replace-all http.extraHeader "Authorization: basic `creds`"
+	fi
 }
 
 is_fs_root() {
@@ -153,6 +193,8 @@ clone_ref_repo() {
 	cd "$REF_DIR"
 	git init --bare
 	set_git_cfg
+	# A token an older version of this script left in the store.
+	git config --unset-all http.extraHeader 2>/dev/null || true
 	fetch_origin -c gc.auto=0
 	cd - > /dev/null
 }
@@ -180,6 +222,8 @@ update_target_repo() {
 	# Rewritten every run: the file goes with the .git that held it, and a
 	# store the caller moved is the caller's decision, not a mismatch.
 	echo "$REF_DIR"/objects > .git/objects/info/alternates
+	git config --unset-all http.extraHeader 2>/dev/null || true
+	untraced grant_token_config
 	# From the store, which has just been fetched: no second connection, and
 	# the same commits as there.
 	git fetch --prune --force --recurse-submodules=no "$REF_DIR" \
@@ -320,6 +364,8 @@ checkout() {
 
 
 [ $# -eq 0 ] && usage
+
+untraced take_token
 
 URL=
 REF_DIR=
