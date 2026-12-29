@@ -27,8 +27,8 @@ inputs:
       A branch, tag or SHA to checkout. A name is looked up on the remote
       only: a branch resolves to origin/<name> and a local branch of that
       name never stands in for it.
-      Default: the ref the workflow runs on - pull/N/merge on a pull request,
-      github.ref_name otherwise
+      Default: the ref the workflow runs on, with its type - refs/heads/<name>,
+      refs/tags/<name> or refs/pull/<N>/merge
   clean:
     description: |
       Whether to clean working directory or not.
@@ -59,11 +59,12 @@ runs:
         CLEAN=$INPUT_CLEAN
 
         REPO=${REPO:-$GITHUB_REPOSITORY}
-        # github.ref_name reads 'N/merge' on a pull request, which is not the
-        # name the merge ref is fetched under.
+        # The full ref of the event, so that a tag is not taken for a branch of
+        # the same name, nor the other way round. github.ref_name does not say
+        # which it is, and reads 'N/merge' on a pull request.
         if [ "$TARGET_DIR" ] && [ -z "$TARGET_REF" ]; then
           case "$GITHUB_REF" in
-            refs/pull/*) TARGET_REF=${GITHUB_REF#refs/} ;;
+            refs/heads/*|refs/tags/*|refs/pull/*) TARGET_REF=$GITHUB_REF ;;
             *) TARGET_REF=$DEFAULT_REF ;;
           esac
         fi

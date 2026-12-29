@@ -4,526 +4,556 @@
 #   ./test.sh            run under bash
 #   SH=dash ./test.sh    run the script under dash (the agents run it on
 #                        git-bash and on macOS, where bash is still 3.2)
+#
+# A case makes a state on disk, runs the script, and looks at what is there
+# afterwards: files, refs, config that a later step reads, exit 0 or not. It
+# does not look at messages, at the number of an exit code, or at how the script
+# got there, so it can judge any other implementation. The states that
+# test-scenarios.sh covers are not repeated here.
 set -u
 
 SCRIPT=$(cd "$(dirname "$0")" && pwd)/git-checkout.sh
 SH=${SH:-bash}
-T=$(mktemp -d)
-# Several cases here wait out the fetch retries. The defaults are what runs on
-# an agent, not what a suite can afford.
-: "${GIT_FETCH_RETRIES:=2}"
-: "${GIT_FETCH_DELAY:=1}"
-export GIT_FETCH_RETRIES GIT_FETCH_DELAY
+# git-bash hands git a windows spelling of a path, and git gives that one back.
+physical() ( cd "$1" && { [ "${MSYSTEM:-}" ] && pwd -W || pwd -P; } )
+T=$(mktemp -d) && T=$(physical "$T") && [ "$T" ] || exit 1
+unset GITHUB_TOKEN CHECKOUT_TOKEN
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=$T/config GIT_FETCH_RETRIES=1 GIT_FETCH_DELAY=0
+mkdir "$T/template" # empty: the sample hooks are most of the size of a repository
+printf '[init]\n\tdefaultBranch = main\n\ttemplateDir = %s\n[user]\n\tname = t\n\temail = t@t\n' "$T/template" > "$T/config"
 
-PASS=0; FAIL=0; SKIP=0
-ok()    { PASS=$((PASS+1)); echo "ok   - $1"; }
-bad()   { FAIL=$((FAIL+1)); echo "FAIL - $1"; }
-is()    { [ "$2" = "$3" ] && ok "$1" || bad "$1 (want '$2', got '$3')"; }
-rc_is() { [ "$2" = "$RC" ] && ok "$1 (rc=$RC)" || bad "$1 (want rc=$2, got rc=$RC)"; }
-has()   { echo "$OUT" | grep -q "$2" && ok "$1" || bad "$1 (output lacks '$2')"; }
-hasnt() { echo "$OUT" | grep -q "$2" && bad "$1 (output has '$2')" || ok "$1"; }
-skip()  { SKIP=$((SKIP+1)); echo "skip - $1"; }
-# git-bash hands git a windows spelling of a posix path and gives it back that
-# way, so two strings can name one directory. Compare as directories.
-abspath() { ( cd "$1" 2>/dev/null && { [ "${MSYSTEM:-}" ] && pwd -W || pwd -P; } ); }
-is_path() {
-	[ "$2" = "$3" ] && { ok "$1"; return; }
-	A=$(abspath "$2"); B=$(abspath "$3")
-	[ -n "$A" ] && [ "$A" = "$B" ] && ok "$1" || bad "$1 (want '$2', got '$3')"
+# --- how a case runs ------------------------------------------------------
+# t <name> <function> [args]: one case in a new directory W, eight at a time.
+N=0
+t() {
+	N=$((N + 1)); mkdir "$T/$N"
+	one_case "$N" "$@" &
+	[ $((N % 8)) != 0 ] || wait
 }
-objects() { find "$1" -type f 2>/dev/null | wc -l | tr -d ' '; }
-# What a target holds itself, leaving out objects/info - where alternates live.
-own_objects() { find "$1" -type f 2>/dev/null | grep -v '/info/' | wc -l | tr -d ' '; }
+one_case() {
+	local n=$1 name=$2; shift 2
+	cp "$T/config" "$T/$n"
+	( set -e; cd "$T/$n"; W=$T/$n URL=$T/$n/origin.git
+	  export W GIT_CONFIG_GLOBAL=$W/config; "$@" ) > "$T/$n/log" 2>&1
+	if [ $? = 0 ]; then echo "ok   - $name"
+	else echo "FAIL - $name"; tail -n 25 "$T/$n/log" | sed 's/^/    /'; fi > "$T/$n/result"
+}
+fail() { echo "WRONG: $1"; exit 1; }
 
-RUN() { local wd=$1; shift; OUT=$(cd "$wd" && "$SH" "$SCRIPT" "$@" 2>&1); RC=$?; }
+# script <args>: RC is the exit code. bin/ is where a case puts programs, and
+# the file 'pid' has the process of the script. VARS is for its environment.
+script() {
+	RC=0; env PATH="$PWD/bin:$PATH" ${VARS-} sh -c 'echo $$ > pid; exec "$@"' sh "$SH" "$SCRIPT" "$@" > out 2>&1 || RC=$?
+	echo "+ git-checkout.sh $*"; cat out
+}
+# run <ref> [args]: on our store and our checkout.
+run() { script --repo "$URL" --ref-dir "${STORE:-store.git}" --target-dir "${SRC:-src}" --target-ref "$@"; }
 
-# --- an origin with a couple of commits, and a work area ------------------
-git -c init.defaultBranch=main init -q --bare "$T/origin.git"
-git -c init.defaultBranch=main init -q "$T/seed"
-cd "$T/seed"; git config user.email t@t; git config user.name t
-echo one > a; mkdir sub; echo steady > sub/b
-git add .; git commit -qm c1
-echo two > a; git commit -qam c2
-git push -q "$T/origin.git" main
-cd /
+# --- what a run left ------------------------------------------------------
+stopped() { [ "$RC" != 0 ] || fail "exit 0"; }
+# right <ref>: exit 0, and the checkout is that commit of the origin.
+right() {
+	local src=${SRC:-src} id file
+	[ "$RC" = 0 ] || fail "exit $RC"
+	id=$(git -C origin.git rev-parse "$1^{commit}")
+	[ "$(git -C "$src" rev-parse HEAD)" = "$id" ] || fail "HEAD is not $1"
+	for file in $(git -C origin.git ls-tree -r --name-only "$id"); do
+		git -C origin.git show "$id:$file" | cmp - "$src/$file" || fail "$file is not that of $1"
+	done
+	[ -z "$(git -C "$src" status --porcelain --untracked-files=no)" ] || fail "git sees changes"
+}
+right_or_stopped() { [ "$RC" != 0 ] || right "$1"; }
+kept() { [ "$(cat src/untracked)" = KEEP ] || fail "the untracked file is gone"; }
+# Every file and link in these directories, with its content.
+shot() { find "$@" -type f -exec cksum {} + | sort; find "$@" -type l -exec ls -l {} + | sort; }
+# untouched "<directories>" <command>: it changes nothing there.
+untouched() {
+	local dirs=$1; shift
+	shot $dirs > shot; "$@"; shot $dirs | diff shot - || fail "files in $dirs changed"
+}
+# The checkout as its user knows it: HEAD, branches, files.
+work() {
+	cat src/.git/HEAD; git -C src for-each-ref refs/heads
+	find src -name .git -prune -o -type f -exec cksum {} + | sort
+}
+# refused <command>: it fails, and the checkout is as it was.
+refused() { local before; before=$(work); "$@"; stopped; [ "$before" = "$(work)" ] || fail "the checkout changed"; }
 
-# Moves origin/main on: the content of 'a' is the name of the commit.
-advance() { ( cd "$T/seed" && echo "$1" > a && git commit -qam "$1" && git push -q "$T/origin.git" main ); }
+# --- what a case starts from ----------------------------------------------
+# On the origin: c1 (also branch 'old'), c2 and c3 on 'main', and one commit
+# that only the annotated tag 'side' leads to. In our store: all of it, as loose
+# objects. In our checkout: 'old', an untracked file and a local branch.
+mkdir "$T/made" && cd "$T/made" || exit 1
+( set -e
+  git init -q --bare origin.git; git init -q "$T/seed"; cd "$T/seed"
+  mkdir sub; echo one > a; echo steady > sub/b; git add .; git commit -qm c1; git branch old
+  echo two > a; git commit -qam c2; echo three > a; git commit -qam c3
+  git checkout -q --detach; echo side > a; git commit -qam side; git tag -a -m side side
+  git push -q "$T/made/origin.git" old main side; cd "$T/made"
+  git init -q --bare store.git; git -C store.git remote add origin "$T/made/origin.git"
+  git -C store.git fetch -q --tags origin '+refs/heads/*:refs/remotes/origin/*'
+  git init -q src; git -C src remote add origin "$T/made/origin.git"
+  echo "$T/made/store.git/objects" > src/.git/objects/info/alternates
+  git -C src fetch -q --tags origin '+refs/heads/*:refs/remotes/origin/*'
+  git -C src checkout -q -B old origin/old; git -C src branch mine; echo KEEP > src/untracked
+)
+[ $? = 0 ] || { echo "FAIL - the repositories to test with, in $T"; exit 1; }
 
-W=$T/ws; mkdir -p "$W"
-ARGS=(--repo "$T/origin.git" --ref-dir ref.git --target-dir src --target-ref main)
-HEAL="SELF-HEAL"
-TARGET_HEAL="SELF-HEAL: target git-dir"
+ours() {
+	cp -R "$T/made/." .; ours_is "$URL"
+	echo "$W/store.git/objects" > src/.git/objects/info/alternates
+	git -C src update-index -q --refresh
+}
+ours_is() { git config --file store.git/config remote.origin.url "$1"; git config --file src/.git/config remote.origin.url "$1"; }
+# publish <content> <ref>...: refs on the origin to a new commit on top of main,
+# with this content in 'a'.
+publish() {
+	local id ref
+	id=$(export GIT_DIR=origin.git GIT_INDEX_FILE=$W/index; git read-tree refs/heads/main
+	     git update-index --cacheinfo "100644,$(echo "$1" | git hash-object -w --stdin),a"
+	     git commit-tree -p refs/heads/main -m "$1" "$(git write-tree)")
+	shift; for ref in "$@"; do git -C origin.git update-ref "$ref" "$id"; done
+}
+advance() { publish new refs/heads/main; }
+# unpublish <ref>...
+unpublish() { local ref; for ref in "$@"; do git -C origin.git update-ref -d "$ref"; done; }
+# hurt <missing|torn> <object>: in our store.
+hurt() {
+	local id; id=$(git -C origin.git rev-parse "$2"); id=store.git/objects/${id:0:2}/${id:2}
+	chmod u+w "$id"; if [ "$1" = missing ]; then rm "$id"; else : > "$id"; fi
+}
+# another: a second checkout on our store, on a commit the origin has no more.
+another() {
+	publish gone refs/heads/gone; git -C store.git fetch -q origin gone
+	git clone -qsn store.git another; git -C another checkout -q --detach "$(git -C origin.git rev-parse gone)"
+	unpublish refs/heads/gone
+}
+another_works() { [ "$(git -C another show HEAD:a)" = gone ] || fail "the other checkout lost its objects"; }
 
-# Where ln -s only copies - git-bash without winsymlinks:nativestrict - the
-# symlink cases would pass without testing anything.
-if ln -s . "$T/symprobe" 2>/dev/null && [ -L "$T/symprobe" ]; then HAVE_SYMLINK=1; else HAVE_SYMLINK=; fi
-rm -rf "$T/symprobe"
-# Where an unwritable directory does not stop a delete - running as root, or
-# git-bash, whose chmod does not bite - clean cannot be made to fail.
-mkdir -p "$T/wprobe/d"; echo x > "$T/wprobe/d/f"; chmod a-w "$T/wprobe/d"
-if rm "$T/wprobe/d/f" 2>/dev/null; then HAVE_PERM=; else HAVE_PERM=1; fi
-chmod u+w "$T/wprobe/d"; rm -rf "$T/wprobe"
+# program <name> <shell text>: a program in bin/. N counts its calls.
+program() {
+	mkdir -p bin; rm -f "bin/$1.n"
+	printf '#!/bin/sh\nN=$(($(cat "$W/bin/%s.n" 2>/dev/null || echo 0) + 1)); echo $N > "$W/bin/%s.n"\n%s\n' "$1" "$1" "$2" > "bin/$1"
+	chmod +x "bin/$1"
+}
+# fault <command> <n> <shell text>: happens in the n-th call of that command.
+fault() { program "$1" "[ \$N != $2 ] || { $3; }; exec '$(command -v "$1")' \"\$@\""; }
+# filter <shell text>: git starts it to write 'a'. It prints the content, or fails.
+filter() {
+	program smudge "$1"; echo 'a filter=t' > attributes
+	git config --global core.attributesFile "$W/attributes"; git config --global filter.t.smudge "'$W/bin/smudge'"
+	git config --global filter.t.clean cat; git config --global filter.t.required true
+}
+# connect <shell text>: happens on every connection to the origin. 'exit 1' is an
+# origin that hangs up.
+connect() {
+	program git-remote-test "$1
+exec git remote-ext \"\$1\" \"git %s $W/origin.git\""
+	URL=test::origin.git; ours_is "$URL"
+}
 
-echo "# checkout under $SH ($("$SH" -c 'echo $0') / git $(git --version | awk '{print $3}'))"
+# Without real symlinks (git-bash), or where a directory without write
+# permission does not stop a delete (git-bash, root), some states cannot be made.
+if ln -s . "$T/link" 2>/dev/null && [ -L "$T/link" ]; then HAVE_SYMLINK=1; else HAVE_SYMLINK=; fi
+mkdir "$T/locked"; : > "$T/locked/file"; chmod a-w "$T/locked"
+if rm "$T/locked/file" 2>/dev/null; then HAVE_PERM=; else HAVE_PERM=1; fi
+chmod u+w "$T/locked"
 
-# --- the happy paths ------------------------------------------------------
-RUN "$W" "${ARGS[@]}";                        rc_is "fresh clone" 0
-is  "  checks out the ref" two "$(cat "$W/src/a")"
-[ -s "$W/src/.git/objects/info/alternates" ] && ok "  borrows from the reference store" || bad "  borrows from the reference store"
-hasnt "  and heals nothing" "$HEAL"
+# --- what a ref means -----------------------------------------------------
+ids() {
+	local main side; main=$(git -C "$T/made/origin.git" rev-parse main); side=$(git -C "$T/made/origin.git" rev-parse side)
+	ours
+	run "$(echo "$main" | tr a-f A-F)"; right main
+	run "$side"; right side
+	run main; run "${side:0:12}"; right side
+}
+t "an id in capitals, the id of a tag object, a short one" ids
 
-RUN "$W" "${ARGS[@]}";                        rc_is "update of a healthy checkout" 0
-hasnt "  heals nothing either" "$HEAL"
+wrong_ids() {
+	local id; ours
+	for id in 1234567890123456789012345678901234567890 "$(git -C origin.git rev-parse main:a)" "$(git -C origin.git rev-parse main^{tree})"; do
+		refused run "$id" --clean
+	done
+}
+t "an id that is no commit of the origin is refused" wrong_ids
 
-RUN "$W" --repo "$T/origin.git" --ref-dir ref.git
-rc_is "the reference store on its own" 0
-hasnt "  and still nothing to heal" "$HEAL"
+# Every name here is two things on the origin.
+names() {
+	ours; publish tag refs/tags/main; publish topic refs/heads/topic; publish tag-topic refs/tags/topic
+	publish pull refs/pull/42/merge; publish pull-head refs/pull/42/head
+	publish tag-pull refs/tags/pull/42/merge refs/tags/pull/42/head refs/tags/pull/next/merge
+}
+# The shell block of action.yml, run the way the runner runs it.
+# event <GITHUB_REF> <github.ref_name> [the ref input]
+awk 'on { sub(/^        /, ""); print } /^ *run: [|]/ { on = 1 }' "$(dirname "$SCRIPT")/action.yml" > "$T/action.sh"
+event() {
+	git config --global "url.$W/origin.git.insteadOf" https://github.com/owner/repo.git
+	ours_is https://github.com/owner/repo.git; RC=0
+	INPUT_REPOSITORY='' INPUT_COMMON_PATH=store.git INPUT_PATH=src INPUT_REF=${3:-} INPUT_CLEAN=true GITHUB_TOKEN='' \
+		DEFAULT_REF=$2 GITHUB_REF=$1 GITHUB_REPOSITORY=owner/repo ACTION_PATH=$(dirname "$SCRIPT") \
+		bash --noprofile --norc -eo pipefail "$T/action.sh" || RC=$?
+}
+events() {
+	names
+	event refs/tags/main main;          right refs/tags/main
+	event refs/pull/42/merge 42/merge;  right refs/pull/42/merge
+	event refs/other/x main;            right refs/heads/main
+	event refs/tags/topic topic main;   right refs/heads/main
+	event refs/heads/main main;         right refs/heads/main
+	echo pushed > src/a; git -C src commit -qam pushed; git -C src push -q origin HEAD
+	[ "$(git -C origin.git show refs/heads/main:a)" = pushed ] || fail "a push from the checkout does not reach the branch"
+	unpublish refs/heads/topic refs/pull/42/merge
+	refused event refs/heads/topic topic
+	refused event refs/pull/42/merge 42/merge
+}
+t "the action checks out the ref of the event, by its type" events
 
-# --- the contract: tracked content always ends up at the ref --------------
-echo LOCAL-EDIT > "$W/src/a"
-RUN "$W" "${ARGS[@]}";                        rc_is "a modified tracked file" 0
-is  "  is reset to the ref" two "$(cat "$W/src/a")"
+plain_names() {
+	names
+	run refs/tags/main;     right refs/tags/main
+	run refs/heads/main;    right refs/heads/main
+	run topic;              right refs/heads/topic
+	run refs/pull/42/head;  right refs/pull/42/head
+	run pull/42/merge;      right refs/pull/42/merge
+	run pull/next/merge;    right refs/tags/pull/next/merge
+}
+t "a full ref is that ref, a plain name a branch, then a tag" plain_names
 
-advance three
-echo DIRTY > "$W/src/sub/b"
-RUN "$W" "${ARGS[@]}";                        rc_is "a tracked file the new commit does not touch" 0
-is  "  is restored all the same" steady "$(cat "$W/src/sub/b")"
-is  "  and the ref is checked out" three "$(cat "$W/src/a")"
-is  "  leaving the tree clean" "" "$(git -C "$W/src" status --porcelain --untracked-files=no)"
+that_or_nothing() {
+	local name; names; unpublish refs/pull/42/merge refs/heads/topic
+	for name in refs/heads/topic refs/heads/side "refs/tags/$(git -C origin.git rev-parse main)" refs/tags/old refs/main \
+		refs/remotes/origin/main refs/pull/7/merge refs/pull/42/merge pull/42/merge; do
+		refused run "$name"
+	done
+}
+t "a full ref that is not there is refused" that_or_nothing
 
-mkdir -p "$W/src/out/devel"; echo CACHE > "$W/src/out/devel/artifact.o"
-RUN "$W" "${ARGS[@]}";                        rc_is "an unrelated untracked file" 0
-is  "  survives without --clean" CACHE "$(cat "$W/src/out/devel/artifact.o")"
+pull_branch() {
+	ours; publish branch refs/heads/pull/42/merge
+	refused run pull/42/merge; refused run refs/pull/42/merge
+	run refs/heads/pull/42/merge; right refs/heads/pull/42/merge
+	unpublish refs/heads/pull/42/merge; publish pull refs/pull/42/merge
+	refused run refs/heads/pull/42/merge
+	run pull/42/merge; right refs/pull/42/merge
+}
+t "a branch named like a pull request is not one" pull_branch
 
-RUN "$W" "${ARGS[@]}" --clean;                rc_is "the same file with --clean" 0
-[ -e "$W/src/out/devel/artifact.o" ] && bad "  is removed" || ok "  is removed"
+# --- a healthy checkout ---------------------------------------------------
+# quiet <what the checkout has been through> [args of the run]
+quiet() {
+	ours; run main; right main
+	case $1 in
+		sparse) git -C src sparse-checkout set --no-cone /a; git -C src sparse-checkout disable ;;
+		machine) git config --global core.sparseCheckout true ;;
+	esac
+	shift
+	touch -t 200101010101 src/sub/b; git -C src update-index -q --refresh; touch -r src/sub/b mtime
+	advance; run main "$@"; right main
+	[ ! src/sub/b -nt mtime ] && [ ! src/sub/b -ot mtime ] || fail "a file that did not change was written"
+}
+t "an update writes only the files that changed" quiet nothing
+t "  with --clean too" quiet nothing --clean
+t "  after a sparse checkout that was switched off" quiet sparse
+t "  with core.sparseCheckout set for the whole machine" quiet machine
 
-# In info/exclude, not a .gitignore: a tracked file would have to be added to
-# the repository, and an untracked one is not ignored - it is just untracked.
-printf 'out/\n' > "$W/src/.git/info/exclude"; mkdir -p "$W/src/out"; echo IGNORED > "$W/src/out/ignored.o"
-git -C "$W/src" status --porcelain --ignored | grep -q '^!! out/' \
-    && ok "prep: git does ignore it" || bad "prep: git does ignore it"
-RUN "$W" "${ARGS[@]}";                        rc_is "an ignored file" 0
-is  "  survives without --clean" IGNORED "$(cat "$W/src/out/ignored.o")"
-RUN "$W" "${ARGS[@]}" --clean;                rc_is "and with --clean" 0
-[ -e "$W/src/out/ignored.o" ] && bad "  it is removed" || ok "  it is removed"
-hasnt "  by cleaning it, not by rebuilding the git dir" "$TARGET_HEAL"
-: > "$W/src/.git/info/exclude"
+left_refspec() {
+	ours; git -C src config --add remote.origin.fetch '^refs/heads/main'
+	run main; right main; advance; git -C src fetch -q
+	[ "$(git -C src show refs/remotes/origin/main:a)" = new ] || fail "a plain fetch does not bring main"
+}
+t "a refspec left in the checkout does not hold back a later 'git fetch'" left_refspec
 
-is  "the branch is set up to push" origin "$(git -C "$W/src" config branch.main.remote)"
-is  "  at the ref it was checked out from" refs/heads/main "$(git -C "$W/src" config branch.main.merge)"
+borrows() {
+	ours; mv src/.git/objects/info/alternates .
+	case $1 in new) mv src src.old ;; torn) printf '%s\0%s\n' "$W/store" ".git/objects" > src/.git/objects/info/alternates ;; esac
+	run main; right main
+	[ -z "$(find src/.git/objects -type f ! -path '*/info/*')" ] || fail "the checkout has objects of its own"
+}
+t "a new checkout copies no objects" borrows new
+t "a checkout that lost its link to the store copies none either" borrows lost
+t "  nor one with a zero byte in that link" borrows torn
 
-# --- a checkout with nothing to check out from ---------------------------
-rm -rf "$W/src2"; mkdir -p "$W/src2"
-echo STALE > "$W/src2/a"; echo KEEPME > "$W/src2/marker"
-RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir src2 --target-ref main
-rc_is "a work tree that was never a repository" 0
-is  "  overwrites an untracked file on a tracked path" three "$(cat "$W/src2/a")"
-is  "  and keeps one that is in nobody's way" KEEPME "$(cat "$W/src2/marker")"
-is  "  and says so once" 1 "$(echo "$OUT" | grep -c "$TARGET_HEAL")"
+# A power loss can empty the files that a run wrote last.
+nothing_known() { ours; : > src/.git/config; : > src/.git/objects/info/alternates; run main; right main; kept; }
+t "a checkout that lost its config and its link to the store" nothing_known
 
-rm -rf "$W/src6"
-RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir src6 --target-ref main
-rc_is "a target directory that did not exist" 0
-hasnt "  is a clone, not a repair" "$HEAL"
+env_vars() {
+	ours; git clone -q origin.git theirs; : > theirs/.git/grafts; echo x > theirs/.git/shallow; advance
+	local d=$W/theirs/.git
+	VARS="GIT_DIR=$d GIT_WORK_TREE=$W/theirs GIT_INDEX_FILE=$d/index GIT_COMMON_DIR=$d GIT_OBJECT_DIRECTORY=$d/objects
+		GIT_ALTERNATE_OBJECT_DIRECTORIES=$d/objects GIT_NAMESPACE=x GIT_CONFIG=$d/config GIT_SHALLOW_FILE=$d/shallow GIT_GRAFT_FILE=$d/grafts"
+	untouched theirs run main --clean; right main
+}
+t "git variables of the caller change nothing" env_vars
 
-rm -rf "$W/src7"; mkdir -p "$W/src7"
-RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir src7 --target-ref main
-rc_is "an empty target directory" 0
-hasnt "  is a clone too" "$HEAL"
+# --- damage ---------------------------------------------------------------
+# damaged <missing|torn> <object> <ref to check out, or 'id' or 'short-id' of the object> [graph] [pack] [fresh]
+damaged() {
+	ours
+	case "$*" in *graph*) git -C store.git commit-graph write --reachable ;; esac
+	case "$*" in *pack*) git config --global fetch.unpackLimit 1 ;; esac
+	case "$*" in *fresh*) mv src src.old ;; esac
+	local ref=$3; case $3 in *id) ref=$(git -C origin.git rev-parse "$2") ;; esac; [ "$3" != short-id ] || ref=${ref:0:10}
+	hurt "$1" "$2"; run "$ref"; right "$ref"
+	case "$*" in *fresh*) ;; *) kept ;; esac
+	[ "$1" = missing ] || git -C store.git fsck || fail "the store is still damaged"
+}
+while read -r HOW OBJECT REF WITH; do
+	t "$HOW in the store: $OBJECT, for $REF${WITH:+ ($WITH)}" damaged $HOW "$OBJECT" $REF $WITH
+done <<-END
+	torn main:a main pack
+	torn main^{tree} main fresh
+	missing main main
+	torn main main
+	torn main main graph
+	torn side side
+	torn side^{commit} side
+	missing main~1 id
+	torn main~1 id
+	torn main~1 short-id graph
+END
 
-# --- damage the action is expected to heal on its own --------------------
-mkdir -p "$W/src/out"; echo CACHE > "$W/src/out/artifact.o"
-git -C "$W/src" config --unset remote.origin.url
-RUN "$W" "${ARGS[@]}";                        rc_is "a target whose remote url is gone" 0
-has "  is rebuilt" "$TARGET_HEAL"
-is  "  keeping the build cache" CACHE "$(cat "$W/src/out/artifact.o")"
-is  "  and the ref is checked out" three "$(cat "$W/src/a")"
+torn_tag() {
+	ours; run main; local id; id=$(git -C origin.git rev-parse side); id=src/.git/objects/${id:0:2}/${id:2}
+	mkdir -p "$(dirname "$id")"; echo torn > "$id"
+	run side; right side; kept
+}
+t "a tag that is torn in the checkout only" torn_tag
 
-rm "$W/src/.git/config"
-RUN "$W" "${ARGS[@]}";                        rc_is "a target with no config at all" 0
-has "  is rebuilt too" "$TARGET_HEAL"
+lost_head() {
+	ours; publish gone refs/heads/gone; run gone; right gone; unpublish refs/heads/gone
+	mv store.git/objects lost; mkdir store.git/objects
+	run main; right main; kept
+}
+t "a checkout on a commit that nobody has any more" lost_head
 
-rm -rf "$W/src/.git"
-RUN "$W" "${ARGS[@]}";                        rc_is "a work tree whose .git is gone" 0
-is  "  is checked out again" three "$(cat "$W/src/a")"
-is  "  the build cache outlives that as well" CACHE "$(cat "$W/src/out/artifact.o")"
+stores() { find . -type d -name objects | sort; ls -d store.git*; }
+new_store() {
+	ours; printf '[' > store.git/config; mkdir plain; stores > before
+	STORE=store.git/ run main; right main; kept; git -C store.git fsck
+	stores | cmp - before || fail "a copy of the store stays"
+	[ "$(ls -ld store.git | cut -c1-10)" = "$(ls -ld plain | cut -c1-10)" ] || fail "other users cannot read the new store"
+}
+t "a store that is replaced leaves no copy, and is open to other users" new_store
 
-head -c 300 /dev/urandom > "$W/src/.git/index"
-RUN "$W" "${ARGS[@]}";                        rc_is "a corrupt index" 0
-has "  is rebuilt" "$TARGET_HEAL"
-is  "  leaving the tree clean" "" "$(git -C "$W/src" status --porcelain --untracked-files=no)"
+no_head() { ours; another; mv store.git/HEAD lost; run main; right main; kept; another_works; }
+t "a store without a HEAD keeps its objects" no_head
 
-head -c 300 /dev/urandom > "$W/src/.git/index"
-RUN "$W" "${ARGS[@]}" --clean;                rc_is "a corrupt index with --clean" 0
-is  "  still honours clean" "" "$(git -C "$W/src" status --porcelain --ignored)"
+bare_objects() { ours; mkdir lost; mv store.git/refs store.git/config src lost; run main; right main; }
+t "a store that lost its refs and its config" bare_objects
 
-rm -rf "$W/src3"; git -c init.defaultBranch=main init -q "$W/src3"
-RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir src3 --target-ref main
-rc_is "a target that was init'd but never fetched" 0
-is  "  is checked out" three "$(cat "$W/src3/a")"
+moved_objects() {
+	ours; mv store.git/objects elsewhere; ln -s "$W/elsewhere" store.git/objects; advance
+	run main; right main; [ -L store.git/objects ] || fail "the objects are back on the first disk"
+}
 
-rm -rf "$W/src4"; mkdir -p "$W/src4"; echo "gitdir: $W/src/.git" > "$W/src4/.git"
-S_HEAD=$(git -C "$W/src" rev-parse HEAD); S_TREE=$(git -C "$W/src" status --porcelain)
-RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir src4 --target-ref main
-rc_is "a target whose .git names another checkout" 0
-[ -d "$W/src4/.git" ] && ok "  gets a git dir of its own" || bad "  gets a git dir of its own"
-is  "  and the ref's content" three "$(cat "$W/src4/a")"
-is  "  the other checkout keeps its HEAD" "$S_HEAD" "$(git -C "$W/src" rev-parse HEAD)"
-is  "  and its work tree" "$S_TREE" "$(git -C "$W/src" status --porcelain)"
-[ -d "$W/src/.git" ] && ok "  along with its git dir" || bad "  along with its git dir"
+# git goes up to the next repository from a directory it cannot read.
+inside() {
+	git clone -q "$T/made/origin.git" outer; mkdir outer/in; cd outer/in; W=$W/outer/in; URL=$W/origin.git; ours
+	: > "$1/HEAD"; git config --file ../.git/config remote.origin.url "$URL"; echo edited > ../a
+	advance; untouched "../.git ../a ../sub" run main; right main
+}
+t "a store with an empty HEAD inside another repository of the same url" inside store.git
+t "a checkout with an empty HEAD inside another repository of the same url" inside src/.git
 
-if [ "$HAVE_SYMLINK" ]; then
-	rm -rf "$W/src5"; mkdir -p "$W/src5"; ln -s "$W/src/.git" "$W/src5/.git"
-	S_HEAD=$(git -C "$W/src" rev-parse HEAD); S_TREE=$(git -C "$W/src" status --porcelain)
-	RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir src5 --target-ref main
-	rc_is "a target whose .git is a symlink into another checkout" 0
-	[ -L "$W/src5/.git" ] && bad "  gets a git dir of its own" || ok "  gets a git dir of its own"
-	is  "  and the ref's content" three "$(cat "$W/src5/a")"
-	is  "  the other checkout keeps its HEAD" "$S_HEAD" "$(git -C "$W/src" rev-parse HEAD)"
-	is  "  and its work tree" "$S_TREE" "$(git -C "$W/src" status --porcelain)"
-	[ -d "$W/src/.git" ] && ok "  along with its git dir" || bad "  along with its git dir"
-else
-	skip "a target whose .git is a symlink into another checkout (no symlinks here)"
-fi
+elsewhere() {
+	ours; mkdir theirs; echo theirs > theirs/a; advance
+	git -C src config extensions.worktreeConfig true; git -C src config --worktree core.worktree "$W/theirs"
+	untouched theirs run main --clean; right main
+}
+t "a config.worktree that names another directory" elsewhere
 
-touch "$W/src/.git/index.lock" "$W/src/.git/config.lock" "$W/src/.git/refs/remotes/origin/main.lock"
-advance four
-RUN "$W" "${ARGS[@]}";                        rc_is "a stale lock in the target" 0
-is  "  does not stop the update" four "$(cat "$W/src/a")"
-hasnt "  nor costs a rebuild" "$TARGET_HEAL"
+worktree_gone() {
+	ours; git -C src worktree add -q -b linked "$W/linked"; mv linked lost; echo broken > src/.git/index
+	run main; right main; kept
+}
+t "a linked worktree that is gone does not stop a repair" worktree_gone
 
-touch "$W/ref.git/config.lock" "$W/ref.git/refs/remotes/origin/main.lock"
-advance five
-RUN "$W" "${ARGS[@]}";                        rc_is "a stale lock in the store" 0
-is  "  does not stop the update either" five "$(cat "$W/src/a")"
-hasnt "  and heals nothing" "$HEAL"
+# --- a run that fails half way --------------------------------------------
+no_pack() {
+	ours; advance; printf '[' > store.git/config; stores > before
+	local blob; blob=$(git -C origin.git rev-parse main:a); blob=origin.git/objects/${blob:0:2}/${blob:2}; mv "$blob" blob
+	untouched store.git/objects run main; stopped; kept
+	stores | cmp - before || fail "a part of a new store stays"
+	mv blob "$blob"; run main; right main
+}
+t "an origin that lists its refs and sends no data costs no store" no_pack
 
-# --- the reference store is repaired in place before it is replaced ------
-OBJ_BEFORE=$(objects "$W/ref.git/objects")
-rm "$W/ref.git/HEAD"
-RUN "$W" "${ARGS[@]}";                        rc_is "a store with no HEAD" 0
-has "  says it was reinitialized" "$HEAL: store reinit"
-hasnt "  and was not recloned" "$HEAL: store reclone"
-is  "  saying it once" 1 "$(echo "$OUT" | grep -c "$HEAL")"
-OBJ_AFTER=$(objects "$W/ref.git/objects")
-[ "$OBJ_AFTER" -ge "$OBJ_BEFORE" ] && ok "  keeping its objects ($OBJ_BEFORE -> $OBJ_AFTER)" \
-    || bad "  keeping its objects ($OBJ_BEFORE -> $OBJ_AFTER)"
-is  "  and targets still read through it" five "$(git -C "$W/src" show HEAD:a)"
+store_only() { ours; mv origin.git away; script --repo "$URL" --ref-dir store.git; stopped; }
+t "a store that cannot be updated is a failure" store_only
 
-git -C "$W/ref.git" config --unset remote.origin.url
-git -C "$W/ref.git" config --unset-all remote.origin.fetch
-RUN "$W" "${ARGS[@]}";                        rc_is "a store stripped of its url and refspecs" 0
-is_path "  gets the url back" "$T/origin.git" "$(git -C "$W/ref.git" config --get remote.origin.url)"
-git -C "$W/ref.git" config --get-all remote.origin.fetch | grep -q 'refs/heads' \
-    && ok "  and the heads refspec" || bad "  and the heads refspec"
-hasnt "  with nothing deleted" "$HEAL"
+flaky() { ours; another; connect '[ $N != 1 ] || exit 1'; VARS=GIT_FETCH_RETRIES=2; run main; right main; another_works; }
+t "a connection that fails once costs no store" flaky
 
-rm -rf "$W/refF.git"
-RUN "$W" --repo "$T/origin.git" --ref-dir refF.git
-rc_is "a store that did not exist" 0
-hasnt "  is a clone, not a repair" "$HEAL"
+second_connection() { ours; advance; connect '[ $N != 2 ] || exit 1'; run main; right_or_stopped main; kept; }
+t "a connection that fails later in the run" second_connection
 
-rm -rf "$W/refC.git"
-RUN "$W" --repo "$T/origin.git" --ref-dir refC.git;  rc_is "prep: a store to break" 0
-rm -rf "$W/refC.git/objects"; echo junk > "$W/refC.git/objects"
-RUN "$W" --repo "$T/origin.git" --ref-dir refC.git
-rc_is "a store whose object store is not a directory" 0
-has "  is recloned" "$HEAL: store reclone"
-[ -d "$W/refC.git/objects" ] && ok "  and comes back whole" || bad "  and comes back whole"
-is_path "  with our origin" "$T/origin.git" "$(git -C "$W/refC.git" config --get remote.origin.url)"
+not_a_number() { ours; VARS=GIT_FETCH_RETRIES=lots; run main; right main; }
+t "a retry count that is no number" not_a_number
 
-rm -rf "$W/refB.git"
-RUN "$W" --repo "$T/origin.git" --ref-dir refB.git;  rc_is "prep: a store to tear" 0
-printf '[' > "$W/refB.git/config"
-RUN "$W" --repo "$T/origin.git" --ref-dir refB.git
-rc_is "a store whose config git cannot parse" 0
-is  "  reports one repair, not two" 1 "$(echo "$OUT" | grep -c "$HEAL")"
-has "  and it is the reclone" "$HEAL: store reclone"
-is_path "  with our origin" "$T/origin.git" "$(git -C "$W/refB.git" config --get remote.origin.url)"
+# The checkout of 'a' fails each time, and what happens before that is the case.
+midway() { ours; filter "$1; exit 1"; run main; stopped; kept; }
+ORIGIN='git --git-dir="$W/origin.git"'
+t "the origin goes away during the run" midway '[ ! -d "$W/origin.git" ] || mv "$W/origin.git" "$W/away"'
+t "the ref moves during the run" midway "$ORIGIN update-ref refs/heads/main refs/heads/old"
+t "the ref is deleted during the run" midway "$ORIGIN update-ref -d refs/heads/main"
+t "the ref gives way to a tag of its name during the run" midway \
+	"$ORIGIN update-ref -d refs/heads/main; $ORIGIN update-ref refs/tags/main refs/heads/old"
 
-# --- an origin that does not answer deletes nothing ----------------------
-OBJ_BEFORE=$(objects "$W/ref.git/objects")
-mv "$T/origin.git" "$T/origin-away.git"
-RUN "$W" "${ARGS[@]}"
-rc_is "an origin that does not answer" 1
-has "  says so" "not answering"
-hasnt "  and heals nothing" "$HEAL"
-is  "  the store keeps its objects" "$OBJ_BEFORE" "$(objects "$W/ref.git/objects")"
-is  "  the checkout is left as it was" five "$(cat "$W/src/a")"
-[ -d "$W/src/.git" ] && ok "  with its git dir" || bad "  with its git dir"
-mv "$T/origin-away.git" "$T/origin.git"
-RUN "$W" "${ARGS[@]}";                        rc_is "  and the next run works again" 0
+away_with_damage() {
+	# 'a' is up to date, so the filter runs only once the checkout is made anew.
+	ours; another; run main; right main; hurt torn main:sub/b; mv src/sub/b lost
+	filter '[ ! -d "$W/origin.git" ] || mv "$W/origin.git" "$W/away"; cat'
+	run main; stopped; kept; another_works
+	git config --global --unset core.attributesFile; mv away origin.git; run main; right main; kept
+}
+t "the origin goes away before a damaged store is replaced" away_with_damage
 
-# --- a target the store can no longer answer for -------------------------
-# What a store that was recloned leaves behind: the target still names the
-# commit it was left on, the store no longer has it, and fetch, clean and
-# checkout all fail in a target whose store is healthy.
-rm -rf "$W/refD.git" "$W/srcD"
-( cd "$T/seed" && git checkout -qb vanish && echo v > a && git commit -qam v &&
-  git push -q "$T/origin.git" vanish && git checkout -q main )
-RUN "$W" --repo "$T/origin.git" --ref-dir refD.git --target-dir srcD --target-ref vanish
-rc_is "prep: a target sitting on a branch" 0
-echo KEEPME > "$W/srcD/untracked-probe"
-git -C "$T/seed" push -q "$T/origin.git" --delete vanish
-find "$W/refD.git/objects" -type f -delete
-RUN "$W" --repo "$T/origin.git" --ref-dir refD.git --target-dir srcD --target-ref main
-rc_is "a target whose commit the store cannot supply any more" 0
-has "  fails on the object it cannot read" "bad object"
-has "  and rebuilds the target git dir in the same run" "$TARGET_HEAL"
-is  "  the ref is checked out" five "$(cat "$W/srcD/a")"
-is  "  and the work tree is kept" KEEPME "$(cat "$W/srcD/untracked-probe" 2>/dev/null)"
+torn_again() {
+	ours; printf '[' > store.git/config; local id; id=$(git -C origin.git rev-parse main:a); id=store.git/objects/${id:0:2}/${id:2}
+	filter "chmod u+w '$W/$id'; : > '$W/$id'; exit 1"; run main; stopped; kept
+	git config --global --unset core.attributesFile; run main; right main; kept
+}
+t "a new store that is damaged again" torn_again
 
-# --- caller mistakes are not damage --------------------------------------
-git -C "$W/src" checkout -q -b local-work 2>/dev/null
-echo wip > "$W/src/wip"; git -C "$W/src" add wip
-git -C "$W/src" -c user.email=t@t -c user.name=t commit -qm wip
-git -C "$W/src" checkout -q main
-RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir src --target-ref no-such-ref
-rc_is "an unknown ref fails" 1
-has "  and says why" "target ref does not exist"
-hasnt "  without rebuilding anything" "$HEAL"
-git -C "$W/src" show-ref --verify --quiet refs/heads/local-work \
-    && ok "  leaving local branches alone" || bad "  leaving local branches alone"
+late() {
+	ours; another; connect "[ \$N != 2 ] || $ORIGIN update-ref refs/heads/late refs/heads/main"
+	filter '[ $N -gt 2 ] || exit 1; cat'
+	run late; right_or_stopped main; another_works
+}
+t "a failure on this machine, and a ref the store does not have yet: the store stays" late
 
-echo KEEPME > "$W/src/untracked-probe"
-RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir src --target-ref no-such-ref --clean
-rc_is "an unknown ref is refused before --clean runs" 1
-is  "  so untracked content outruns it" KEEPME "$(cat "$W/src/untracked-probe" 2>/dev/null)"
-rm -f "$W/src/untracked-probe"
-
-RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-ref main
-rc_is "--target-ref without --target-dir fails" 1
-has "  before touching anything" "requires --target-dir"
-
-# --- a branch deleted upstream must not fall back to the local one -------
-( cd "$T/seed" && git checkout -qb gone && echo g > a && git commit -qam g &&
-  git push -q "$T/origin.git" gone && git checkout -q main )
-rm -rf "$W/srcG"
-RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcG --target-ref gone
-rc_is "a branch that exists on the remote" 0
-git -C "$T/seed" push -q "$T/origin.git" --delete gone
-RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcG --target-ref main
-rc_is "prep: the deletion reaches the target" 0
-RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcG --target-ref gone
-rc_is "a branch deleted from the remote fails" 1
-has "  saying it does not exist" "target ref does not exist"
-is  "  rather than building the stale local one" five "$(cat "$W/srcG/a")"
-hasnt "  and heals nothing" "$HEAL"
-
-# --- tags and commit ids -------------------------------------------------
-( cd "$T/seed" && git tag -a -m annotated v1 && git push -q "$T/origin.git" refs/tags/v1 )
-rm -rf "$W/srcT"
-RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcT --target-ref v1
-rc_is "an annotated tag" 0
-is  "  lands on the commit it points at" "$(git -C "$T/seed" rev-parse v1^{commit})" "$(git -C "$W/srcT" rev-parse HEAD)"
-
-SHA_MAIN=$(git -C "$T/seed" rev-parse main)
-RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcT --target-ref "$SHA_MAIN"
-rc_is "a commit id" 0
-is  "  lands on that commit" "$SHA_MAIN" "$(git -C "$W/srcT" rev-parse HEAD)"
-
-# --- a tag deleted upstream ----------------------------------------------
-( cd "$T/seed" && git tag doomed && git push -q "$T/origin.git" refs/tags/doomed )
-rm -rf "$W/srcTD"
-RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcTD --target-ref doomed
-rc_is "a tag that exists on the remote" 0
-git -C "$T/seed" push -q "$T/origin.git" --delete refs/tags/doomed
-RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcTD --target-ref main
-rc_is "prep: the deletion reaches the target" 0
-git -C "$W/srcTD" show-ref --verify --quiet refs/tags/doomed \
-    && bad "  the stale tag is pruned" || ok "  the stale tag is pruned"
-RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcTD --target-ref doomed
-rc_is "a tag deleted from the remote fails" 1
-has "  saying it does not exist" "target ref does not exist"
-hasnt "  and heals nothing" "$HEAL"
-is  "  the checkout is left as it was" five "$(cat "$W/srcTD/a")"
-
-# --- a wrong repository is a caller mistake, never repaired -------------
-git -c init.defaultBranch=main init -q --bare "$T/other.git"
-( cd "$T/seed" && git push -q "$T/other.git" main )
-RUN "$W" --repo "$T/other.git" --ref-dir ref.git
-rc_is "a store belonging to another repository is refused" 1
-has "  and says so" "belongs to"
-is_path "  keeping its origin" "$T/origin.git" "$(git -C "$W/ref.git" config --get remote.origin.url)"
-
-rm -rf "$W/refO.git"
-RUN "$W" --repo "$T/other.git" --ref-dir refO.git --target-dir src --target-ref main
-rc_is "a target belonging to another repository is refused" 1
-has "  and says so" "belongs to"
-is_path "  keeping its origin" "$T/origin.git" "$(git -C "$W/src" config --get remote.origin.url)"
-is  "  and its content" five "$(cat "$W/src/a")"
-
-# --- a directory that was never a store ---------------------------------
-mkdir -p "$W/data"; echo PRECIOUS > "$W/data/artifact.bin"
-RUN "$W" --repo "$T/origin.git" --ref-dir data
-rc_is "a data directory passed as the store" 1
-has "  and says what it is not" "not a repository store"
-is  "  its content survives" PRECIOUS "$(cat "$W/data/artifact.bin" 2>/dev/null)"
-
-rm -rf "$W/wt"; git -c init.defaultBranch=main init -q "$W/wt"
-RUN "$W" --repo "$T/origin.git" --ref-dir wt
-rc_is "a work tree passed as the store is refused too" 1
-
-rm -rf "$W/refR"; mkdir -p "$W/refR/refs"
-RUN "$W" --repo "$T/origin.git" --ref-dir refR
-rc_is "half a store is repaired rather than refused" 0
-[ -d "$W/refR/objects" ] && ok "  and gets its objects" || bad "  and gets its objects"
-
-# --- paths this script refuses to work on -------------------------------
-for ROOT in / // //srv/share; do
-    RUN "$W" --repo "$T/origin.git" --ref-dir "$ROOT"
-    rc_is "the store may not be '$ROOT'" 1
-    has "  and says why" "unsafe repository directory"
-    RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir "$ROOT" --target-ref main
-    rc_is "the target may not be '$ROOT'" 1
+# A run that is killed in its n-th call of git, for every eighth n. Only that
+# call kills: the parent of a later one may be a process that is not ours. What
+# is left running gets no git any more.
+killed() {
+	local n=$2; while [ ! -e done ]; do
+		mkdir "$n"
+		( cd "$n"; W=$W/$n; URL=$W/origin.git; ours; mkdir store.git.new store.git.old; echo theirs | tee store.git.new/x > store.git.old/x
+		  case $1 in
+			store) printf '[' > store.git/config ;;
+			checkout) echo broken > src/.git/index; echo own | git -C src hash-object -w --stdin ;;
+		  esac
+		  program git "[ \$N -lt $n ] || { [ \$N != $n ] || kill -9 \$(cat '$W/pid') \$PPID; exit 1; }; exec '$(command -v git)' \"\$@\""
+		  run main
+		  [ "$(cat bin/git.n)" -ge "$n" ] || touch ../done
+		  # Windows moves no directory while a program from it still ends.
+		  for _ in 1 2 3 4 5 6 7 8 9 10; do mv bin bin.old && break; sleep 1; done
+		  untouched "store.git.new store.git.old" run main; right main; kept )
+		n=$((n + 8))
+	done
+}
+for FROM in 1 4; do
+	t "a job killed while it repairs a store (from call $FROM)" killed store $FROM
+	t "a job killed while it repairs a checkout (from call $FROM)" killed checkout $FROM
 done
 
-mkdir -p "$T/base/keep"; echo PRECIOUS > "$T/base/keep/artifact.bin"
-RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir "$T/base/keep/new/.." --target-ref main --clean
-rc_is "a new path with '..' is refused" 1
-is  "  the dir it would have landed on is untouched" PRECIOUS "$(cat "$T/base/keep/artifact.bin" 2>/dev/null)"
-[ -d "$T/base/keep/.git" ] && bad "  and was not initialized" || ok "  and was not initialized"
+failing_mv() {
+	ours; printf '[' > store.git/config; fault mv 1 'exit 1'
+	run main; right_or_stopped main; kept
+	mv bin bin.old; run main; right main; kept
+}
+t "the new store cannot be moved to its place" failing_mv
 
-mkdir -p "$T/base2/keep"; echo PRECIOUS > "$T/base2/keep/artifact.bin"
-RUN "$W" --repo "$T/origin.git" --ref-dir "$T/base2/keep/new/.."
-rc_is "the same for the store" 1
-is  "  its neighbour is untouched too" PRECIOUS "$(cat "$T/base2/keep/artifact.bin" 2>/dev/null)"
-
-RUN "$W" --repo "$T/origin.git" --ref-dir same --target-dir same --target-ref main
-rc_is "one dir for both is refused" 1
-RUN "$W" --repo "$T/origin.git" --ref-dir nest --target-dir nest/inside --target-ref main
-rc_is "a target inside the store is refused" 1
-RUN "$W" --repo "$T/origin.git" --ref-dir nest2/ref.git --target-dir nest2 --target-ref main
-rc_is "a store inside the target is refused" 1
-
-# --- paths with spaces, twice -------------------------------------------
-SP="$T/ws two"; mkdir -p "$SP"
-SARGS=(--repo "$T/origin.git" --ref-dir "ref cache.git" --target-dir "src dir" --target-ref main)
-RUN "$SP" "${SARGS[@]}";                      rc_is "a path with a space, first run" 0
-RUN "$SP" "${SARGS[@]}";                      rc_is "a path with a space, second run" 0
-is  "  checks out the ref" five "$(cat "$SP/src dir/a")"
-
-# --- a refspec left behind by hand must not steer the fetch -------------
-# A negative refspec survives an --add and quietly stops the branch from being
-# updated: origin/main stays where it was, HEAD matches it, and the run reports
-# success over an older commit.
-git -C "$W/src" config --add remote.origin.fetch '^refs/heads/main'
-advance six
-RUN "$W" "${ARGS[@]}";                        rc_is "a negative refspec in the target" 0
-is  "  does not keep the checkout behind" six "$(cat "$W/src/a")"
-is  "  and the refspecs are ours again" 3 "$(git -C "$W/src" config --get-all remote.origin.fetch | wc -l | tr -d ' ')"
-
-git -C "$W/ref.git" config --add remote.origin.fetch '^refs/heads/main'
-advance seven
-RUN "$W" "${ARGS[@]}";                        rc_is "a negative refspec in the store" 0
-is  "  does not hold the store back either" seven "$(cat "$W/src/a")"
-is  "  with our refspecs restored there too" 3 "$(git -C "$W/ref.git" config --get-all remote.origin.fetch | wc -l | tr -d ' ')"
-
-# --- the alternates file is this script's to write -----------------------
-rm -rf "$W/srcA"
-RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcA --target-ref main
-rc_is "prep: a target borrowing from the store" 0
-rm "$W/srcA/.git/objects/info/alternates"
-RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcA --target-ref main
-rc_is "a target that lost its alternates" 0
-is_path "  borrows from the store again" "$W/ref.git/objects" "$(cat "$W/srcA/.git/objects/info/alternates" 2>/dev/null)"
-is  "  without copying the objects into itself" 0 "$(own_objects "$W/srcA/.git/objects")"
-
-printf '%s\n' "$W/refC.git/objects" > "$W/srcA/.git/objects/info/alternates"
-RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcA --target-ref main
-rc_is "an alternates naming another store" 0
-is_path "  is rewritten to the store that was asked for" "$W/ref.git/objects" "$(cat "$W/srcA/.git/objects/info/alternates" 2>/dev/null)"
-
-# --- the token: kept where the next step needs it, nowhere else ---------
-# The store and the target are fetched over https so the token applies, and
-# the machine's own config sends that url at the local origin. Nothing here
-# reaches the network.
-printf '[url "%s"]\n\tinsteadOf = https://example.invalid/repo.git\n' "$T/origin.git" > "$T/gitconfig"
-rm -rf "$W/refK.git" "$W/srcK"
-git init -q --bare "$W/refK.git"
-git config --file "$W/refK.git/config" http.extraHeader "Authorization: basic LEFTBEHIND"
-OUT=$(cd "$W" && GIT_CONFIG_GLOBAL="$T/gitconfig" GITHUB_TOKEN=ghs_TOKENVALUE "$SH" "$SCRIPT" \
-    --repo https://example.invalid/repo.git --ref-dir refK.git --target-dir srcK --target-ref main 2>&1); RC=$?
-rc_is "a run with a token" 0
-WANT_HDR="Authorization: basic $(printf '%s' 'x-access-token:ghs_TOKENVALUE' | base64 | tr -d '\n')"
-is  "  leaves it in the target config, for the steps that push" "$WANT_HDR" \
-    "$(git config --file "$W/srcK/.git/config" --get http.extraHeader)"
-is  "  and nothing in the store, which every job shares" "" \
-    "$(git config --file "$W/refK.git/config" --get http.extraHeader || true)"
-hasnt "  with the token itself kept out of the output" TOKENVALUE
-
-OUT=$(cd "$W" && GIT_CONFIG_GLOBAL="$T/gitconfig" "$SH" "$SCRIPT" \
-    --repo https://example.invalid/repo.git --ref-dir refK.git --target-dir srcK --target-ref main 2>&1); RC=$?
-rc_is "the next run, with no token at all" 0
-is  "  takes the last one out of the target config" "" \
-    "$(git config --file "$W/srcK/.git/config" --get http.extraHeader || true)"
-
-# --- a checkout the next steps can push from ----------------------------
-( cd "$T/seed" && git checkout -qb pushable && echo p > a && git commit -qam p &&
-  git push -q "$T/origin.git" pushable && git checkout -q main )
-rm -rf "$W/srcP"
-RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcP --target-ref pushable
-rc_is "a branch checkout" 0
-is  "  sets the branch's remote" origin "$(git -C "$W/srcP" config branch.pushable.remote)"
-is  "  and what it merges with" refs/heads/pushable "$(git -C "$W/srcP" config branch.pushable.merge)"
-echo pushed > "$W/srcP/pushed-file"
-git -C "$W/srcP" add pushed-file
-git -C "$W/srcP" -c user.email=t@t -c user.name=t commit -qm pushed
-if git -C "$W/srcP" push -q 2>/dev/null; then ok "  and a bare 'git push' reaches origin"; else bad "  and a bare 'git push' reaches origin"; fi
-is  "  which now has the commit" "$(git -C "$W/srcP" rev-parse HEAD)" "$(git -C "$T/origin.git" rev-parse pushable)"
-
-# --- nonsense in the retry knobs -----------------------------------------
-OUT=$(cd "$W" && GIT_FETCH_RETRIES=lots "$SH" "$SCRIPT" "${ARGS[@]}" 2>&1); RC=$?
-rc_is "a retry count that is not a number" 0
-is  "  and the ref is checked out" seven "$(cat "$W/src/a")"
-rm -rf "$W/refN.git"
-OUT=$(cd "$W" && GIT_FETCH_DELAY=soon "$SH" "$SCRIPT" --repo "$T/nope.git" --ref-dir refN.git 2>&1); RC=$?
-rc_is "a retry delay that is not a number, on a fetch that fails" 1
-has "  waits the default instead" "Retrying in 2s"
-has "  and reaches the refusal it should" "not answering"
-
-# --- a failure a rebuild cannot fix --------------------------------------
+undeletable() {
+	ours; echo broken > src/.git/index; local id; id=$(echo own | git -C src hash-object -w --stdin); id=src/.git/objects/${id:0:2}
+	chmod a-w "$id"; run main; right_or_stopped main; kept
+	[ ! -d "$id" ] || chmod u+w "$id"; run main; right main; kept
+}
+# 'a' is a directory that cannot be emptied, with a hard link to a file of others.
+blocked() {
+	ours; echo theirs > theirs; chmod 400 theirs
+	mv src/a lost; mkdir -p src/a/sub; ln theirs src/a/sub/link; chmod a-w src/a/sub
+	run main; right main; [ "$(ls -l theirs | cut -c1-10)" = -r-------- ] || fail "the mode of a file elsewhere changed"
+}
 if [ "$HAVE_PERM" ]; then
-	rm -rf "$W/srcJ"
-	RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcJ --target-ref main
-	rc_is "prep: a target to jam" 0
-	mkdir -p "$W/srcJ/junk/sub"; echo x > "$W/srcJ/junk/sub/f"; chmod a-w "$W/srcJ/junk/sub"
-	RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcJ --target-ref main --clean
-	rc_is "untracked debris that clean cannot remove" 1
-	is  "  rebuilds the git dir once, and no more" 1 "$(echo "$OUT" | grep -c "$TARGET_HEAL")"
-	is  "  the debris is left where it is" x "$(cat "$W/srcJ/junk/sub/f" 2>/dev/null)"
-	chmod u+w "$W/srcJ/junk/sub"; rm -rf "$W/srcJ"
-	rm -rf "$W/srcJ2"
-	RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcJ2 --target-ref main
-	rc_is "prep: another target to jam" 0
-	mkdir -p "$W/srcJ2/junk/sub"; echo x > "$W/srcJ2/junk/sub/f"; chmod a-w "$W/srcJ2/junk/sub"
-	rm -rf "$W/srcJ2/.git"
-	RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcJ2 --target-ref main --clean
-	rc_is "the same debris in a slot that lost its .git" 1
-	is  "  rebuilds the git dir once, and no more" 1 "$(echo "$OUT" | grep -c "$TARGET_HEAL")"
-	is  "  the debris is left where it is" x "$(cat "$W/srcJ2/junk/sub/f" 2>/dev/null)"
-	chmod u+w "$W/srcJ2/junk/sub"; rm -rf "$W/srcJ2"
-else
-	skip "untracked debris that clean cannot remove (deletes are not blocked here)"
+	t "a .git with a part that cannot be deleted" undeletable
+	t "a tracked path that is blocked" blocked
 fi
 
-# --- usage ---------------------------------------------------------------
-RUN "$W";                                     rc_is "no arguments at all" 1
-has "  prints the usage" "Usage:"
-RUN "$W" --ref-dir ref.git;                   rc_is "no repository" 1
-has "  says which one is missing" "repo not defined"
-RUN "$W" --repo "$T/origin.git" --target-dir src --target-ref main
-rc_is "a target with no store" 1
-has "  says that too" "reference dir required"
+# --- whose directory is it ------------------------------------------------
+# theirs <store|checkout> <directory> <commands that make it>: a run on it
+# fails, and changes no file there nor in our own checkout.
+theirs() {
+	local STORE=store.git SRC=src as=$1 dir=theirs/$2; shift 2
+	ours; mkdir theirs; git clone -q origin.git theirs/tree; git clone -q --bare origin.git theirs/bare
+	echo edited > theirs/tree/a; cd theirs; eval "$1"; cd ..; advance
+	if [ $as = store ]; then STORE=$dir; else SRC=$dir; fi
+	untouched "theirs src" run main --clean; stopped
+}
+URL2=https://example.invalid/theirs.git
+refused_first() {
+	ours; git -C src config remote.origin.url "$URL2"; STORE=none.git refused run main
+	[ -z "$(ls -A none.git 2>/dev/null)" ] || fail "a store was made"
+}
+t "no store is made for a checkout of another url" refused_first
+t "a store of another url" theirs store bare "git -C bare config remote.origin.url $URL2"
 
+# Metadata that is a link into another repository: git would write through it.
+link() {
+	ours; git clone -q origin.git theirs; git -C theirs pack-refs --all; git -C theirs tag mine; git -C theirs branch mine; advance
+	[ ! -e "$1" ] || mv "$1" aside; mkdir -p "$(dirname "$1")"; ln -s "$W/theirs/.git/${1#*.git/}" "$1"
+	untouched theirs run main; right_or_stopped main
+}
+if [ "$HAVE_SYMLINK" ]; then
+	t "a store whose objects were moved to another disk" moved_objects
+	t "a .git symlink that leads to another url" theirs checkout tree2 "git -C tree config remote.origin.url $URL2; mkdir tree2; ln -s ../tree/.git tree2/.git"
+	for LINK in store.git/config store.git/refs store.git/refs/remotes \
+		src/.git/config src/.git/index src/.git/logs src/.git/refs src/.git/refs/heads \
+		src/.git/objects/info src/.git/objects/info/alternates; do
+		t "$LINK is a symlink into another repository" link $LINK
+	done
+fi
+
+nowhere() { ours; mv src/.git lost; echo "gitdir: $W/nowhere" > src/.git; run main; right main; kept; }
+t "a .git file that leads nowhere is ours to repair" nowhere
+
+# --- a wrong command line -------------------------------------------------
+usage() { ours; local args; for args; do eval "refused script $args"; done; }
+t "a wrong command line" usage '' '--ref-dir none.git --target-dir src --target-ref main' '--repo "$URL" --ref-dir store.git --target-ref main' \
+	'--repo "$URL" --ref-dir store.git --target-dir src --target-ref' '--repo "$URL" --ref-dir store.git --target-dir src --target-ref main --wrong'
+t "a checkout without a store" usage '--repo "$URL" --target-dir src --target-ref main'
+same_dir() { ours; STORE=both SRC=both run main; stopped; }
+t "one new directory for both" same_dir
+root() { ours; local dir; for dir in / // //srv/share; do STORE=$dir refused run main; SRC=$dir run main; stopped; done; }
+t "the root of a file system" root
+
+# --- the token ------------------------------------------------------------
+# private: the origin has an https url, and answers only to the token.
+HTTPS=https://example.invalid/origin.git
+private() {
+	b64=$(printf x-access-token:ghs_SECRET | base64)
+	connect "[ \"\$(git config --get-urlmatch http.extraHeader $HTTPS)\" = 'Authorization: basic $b64' ] || exit 1"
+	git config --global url.test::origin.git.insteadOf "$HTTPS"; URL=$HTTPS; ours_is "$URL"
+}
+private_store() {
+	ours; another; private; git config --file store.git/config http.extraHeader "Authorization: basic OLD"
+	VARS=GITHUB_TOKEN=ghs_SECRET; run main; right main; another_works
+	! grep -r "basic OLD" store.git || fail "a token that was left in the store is still there"
+}
+t "a private origin costs no store" private_store
+# 'main' needs a new store and a second checkout; the action always passes
+# --debug; a filter is a program that git starts.
+token() {
+	local b64; ours; private; hurt torn main:a
+	filter "env | grep -e SECRET -e $b64 >> '$W/leaked'; cat"
+	VARS="GITHUB_TOKEN=ghs_SECRET CHECKOUT_TOKEN=ghs_SECRET_OF_THE_CALLER"; run main --debug; right main; kept
+	[ ! -s leaked ] || fail "a filter finds the token in its environment"
+	! grep -e SECRET -e "$b64" out || fail "the token is in the output"
+	! grep -r -e SECRET -e "$b64" store.git || fail "the token is in the store, which other jobs share"
+	echo pushed > src/a; git -C src commit -qam pushed; PATH=$PWD/bin:$PATH git -C src push -q || fail "a later step cannot push"
+	VARS=; program git-remote-test "exec git remote-ext \"\$1\" \"git %s $W/origin.git\""; run main; right main
+	! grep -r -e SECRET -e "$b64" src/.git || fail "the token outlives the next run"
+}
+t "a private origin: the token is where the next step needs it, and nowhere else" token
+
+# --- the end --------------------------------------------------------------
+wait
+I=0; while [ $I -lt $N ]; do I=$((I + 1)); cat "$T/$I/result" || echo "FAIL - case $I has no result"; done | tee "$T/results"
+FAILED=$(grep -c '^FAIL' "$T/results")
 echo
-if [ "$SKIP" -gt 0 ]; then
-    echo "$PASS passed, $FAIL failed, $SKIP skipped"
-else
-    echo "$PASS passed, $FAIL failed"
-fi
-rm -rf "$T"
-# Not $FAIL itself: exit codes wrap at 256, so 256 failures would read as 0.
-exit $((FAIL > 0))
+[ "$HAVE_SYMLINK" ] || echo "no real symlinks here: their cases did not run"
+[ "$HAVE_PERM" ] || echo "a directory without write permission does not stop a delete here: those cases did not run"
+[ "$FAILED" = 0 ] && cd / && rm -rf "${T:?}" || echo "The files of every case are in $T"
+echo "$((N - FAILED)) passed, $FAILED failed (cases)"
+[ "$FAILED" = 0 ]

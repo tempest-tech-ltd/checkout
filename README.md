@@ -18,7 +18,8 @@ Note: requires git version >= 2.35
     # Default:
     token: null
 
-    # Common (reference) git repository path under GITHUB_WORKSPACE
+    # Path of the common (reference) git repository, relative to
+    # GITHUB_WORKSPACE or absolute
     # Default:
     common-path: ${repository}.git
 
@@ -27,43 +28,150 @@ Note: requires git version >= 2.35
     # Default:
     path: null
 
-    # A branch, tag or SHA to checkout
-    # Default (if path is not null):
-    ref: ${{ github.event_name == 'pull_request' && format('pull/{0}', github.ref_name) || github.ref_name }}
+    # A branch, a tag or a commit id to checkout, or a full name such as
+    # refs/heads/main (see "Which commit a ref means")
+    # Default (if path is not null): the ref the workflow runs on
+    ref: ${{ github.ref }}
 
     # Whether to clean working directory or not
     # Default:
     clean: true
 ```
 
+# Which commit a ref means
+
+A name is looked up on the remote only. A branch or a tag that was deleted
+there fails the step, even if a local copy of it is left from an earlier run.
+
+- A full name means that type and nothing else: `refs/heads/x` is a branch,
+  `refs/tags/x` is a tag, `refs/pull/N/merge` and `refs/pull/N/head` are pull
+  requests.
+- `pull/N/merge` and `pull/N/head` are pull requests too.
+- Any other short name is a branch. If there is no such branch it is a tag, and
+  if there is no such tag it is a commit id, full or short.
+
+The default is the full name of the ref the workflow runs on, also when
+`repository` is another repository. Set `ref` in that case.
+
 # What the action guarantees
 
 When the step succeeds:
 
-- `HEAD` is the commit the requested `ref` resolves to **on the remote**: a
-  branch through `origin/<ref>`, a tag through `refs/tags/<ref>`, otherwise a
-  commit id. A local branch of the same name is never used - a branch deleted
-  upstream fails the step instead of being built from a leftover copy.
-- Every tracked path matches that commit. The checkout is always forced, so
-  modified tracked files are restored and an untracked file sitting on a
-  tracked path is overwritten.
-- With `clean: true` the working directory holds nothing else: untracked and
-  ignored files, build output included, are removed. With `clean: false` they
-  are left exactly as they were, except an untracked file sitting on a tracked
-  path, which the forced checkout overwrites.
-- The token stays in the checkout's `.git/config`, so the steps after this one
-  can push (see below). It is never written into the common (reference) repo,
-  which every job on the runner shares.
+- `HEAD` is the commit that `ref` means on the remote, and the tracked files
+  are the files of that commit. Changes to tracked files are lost. For the
+  exception see "What is not supported".
+- If `ref` is a branch, the local branch of that name now stands at this commit.
+  Commits that an earlier job made on it and did not push are no longer on it.
+- With `clean: true` untracked and ignored files are removed, build output
+  included. With `clean: false` they stay, with two exceptions: a file or a
+  directory in the place of a tracked file is overwritten, and the last repair
+  step below removes everything.
+- If you pass a token, it is in the `.git/config` of the checkout, so that later
+  steps can push. It stays there until the next run. It is not written into the
+  common repository, which other jobs on the runner share.
 
-When the step fails the job is red and nothing about the directories is
-promised. There is no third outcome: the action does not report success with a
-tree that is not the ref.
+Submodules are not checked out.
 
-`clean` is the only knob. Both directories are repaired in place when a run
-finds them broken - a runner that ran out of disk mid-checkout leaves git dirs
-that no `git` command can open, and the next run rebuilds what it has to
-rather than waiting for someone to log in. The work tree is never deleted
-wholesale, and the common repo only after the remote has answered.
+The log shows the commands of the run without the token. Do not set `GIT_TRACE`
+for this step: git itself would then print the header with the token.
+
+Git hooks, replacement objects (`git replace`) and the settings
+`core.trustctime` and `core.checkStat` have no effect during the run. They could
+put other files in the checkout or hide a changed one.
+
+# What is repaired
+
+A runner that lost power or ran out of disk can leave directories that git
+cannot use. The action repairs them on its own. It takes these steps in this
+order, only as far as it needs to, and each one at most once in a run:
+
+1. **The common repository is repaired in place.** Its objects are kept. If a
+   fetch into it still fails, or a symlink is found in it, it is replaced as in
+   step 3. `objects` may be a symlink.
+2. **The checkout gets a new `.git`.** The files in the directory are not part
+   of this step, but every tracked file is written again afterwards, so a build
+   may take longer. Local branches, commits that were not pushed and settings in
+   the old `.git` are lost. With `clean: false`, files that only an older commit
+   had can stay as untracked files. A sparse checkout becomes a full one. A
+   linked worktree that was made from it with `git worktree add` stops working.
+3. **The common repository is replaced**, if it cannot give all objects of the
+   wanted commit. A new one is cloned beside the old one, and the old one is
+   deleted when the new one is complete. This is a full download, and the disk
+   needs room for both.
+4. **The checkout directory is emptied and filled again**, also with
+   `clean: false`. Build output in it is lost.
+
+Step 4 runs only if the last fetch worked and the ref still means the same
+commit. Then the failure is on this machine. Its cause can also be a git filter
+that fails, or a full disk: the script cannot tell these from a damaged
+checkout. In such a case the run can still fail after step 4, and the build
+output is gone.
+
+# What is not deleted
+
+In these cases the run fails before it writes to either directory:
+
+- The config of `path` or `common-path` names another origin. A config that git
+  cannot read does not count: such a directory is repaired.
+- `common-path` has files in it, and neither a folder `objects` nor a folder
+  `refs`.
+
+In these cases the run fails and does not empty the checkout directory. An
+earlier repair step can have replaced `.git` or the common repository by then,
+and `clean: true` can have done its normal work:
+
+- The ref does not exist, or it does not lead to a commit.
+- The ref means another commit after a repair step than before it. The next run
+  takes the new commit.
+- The server does not answer, or it answers and sends no data. The common
+  repository is not replaced then. A fetch is tried five times, with a pause
+  after each try. If all five fail, the next repair step fetches again and has
+  five tries too: for the common repository that is a new clone, which is
+  dropped when it fails. With the server away these pauses add up to about two
+  minutes.
+
+**Both directories belong to the action.** The origin in the config is all it
+looks at. A repository without an origin, a linked worktree or a submodule given
+as `path`, or a directory with files and no `.git`, is taken for a damaged
+checkout: it gets a new `.git`, its files are overwritten, and with
+`clean: true` or in step 4 all of them are deleted. Do not pass a directory with
+work of your own.
+
+# What to know on your own runners
+
+- Only one run at a time may use a common repository or a checkout. The action
+  deletes the git lock files it finds there, because it takes them for those of
+  a job that died. While the common repository is replaced, git commands in its
+  other checkouts can fail. If the job is killed at that moment, they fail until
+  the next run has cloned it again.
+- Neither of the two directories may be inside the other.
+- The directory that holds the common repository must be writable, and the
+  common repository itself must not be a mount point. For a volume, use a
+  directory inside it. Otherwise a damaged common repository cannot be replaced
+  (step 3 above), and every run fails until you repair it by hand.
+- A job that is killed while it replaces the common repository can leave one
+  directory beside it, with a dot and six characters added to the name:
+  `<common-path>.XXXXXX`. Later runs do not remove it. After a later run has
+  succeeded, and when no job is running, you can delete it by hand.
+
+# What is not supported
+
+- **Files marked with `git update-index --skip-worktree`, without a sparse
+  checkout.** The step succeeds, and such a file can be missing or changed. Do
+  not set this mark in a checkout that the action updates.
+- **On Windows, a tracked file that was changed and kept its size and its
+  modification time.** Git for Windows does not see such a change. The step
+  succeeds and the file stays changed, also with `clean: true`.
+- **A branch on the server named like a pull request**, for example
+  `pull/7/merge`. While pull request 7 has a ref of that name, every run fails,
+  for any `ref`, with
+
+  ```
+  fatal: Cannot fetch both refs/heads/pull/7/merge and refs/pull/7/merge
+  ```
+
+  Delete the branch on the server. A plain `git push` in a pull request job
+  creates such a branch, see "Push commits from a later step".
 
 # Scenarios
 
@@ -75,7 +183,9 @@ wholesale, and the common repo only after the remote has answered.
     path: ${{ github.ref_name }}/src
 ```
 
-## Checkout another branch keeping changes
+## Checkout another branch and keep the build output
+Changes to tracked files are not kept.
+
 ```yaml
 - uses: tempest-tech-ltd/checkout@v3
   with:
@@ -105,11 +215,11 @@ wholesale, and the common repo only after the remote has answered.
   with:
     repository: https://git.example.com/my-repo.git
     path: my-repo-src
+    ref: main
 ```
 
 ## Push commits from a later step
-Nothing extra is needed. A branch checkout leaves the branch tracking
-`origin`, and the token stays in the checkout's config, so a plain
+After the checkout of a branch, a plain `git push` goes to that branch:
 
 ```yaml
 - shell: bash
@@ -118,9 +228,30 @@ Nothing extra is needed. A branch checkout leaves the branch tracking
     git -C src push
 ```
 
-works - as it does after `actions/checkout` with its default
-`persist-credentials`. The token the push uses is the one passed to `token:`;
-give the action a token that may write.
+It uses the token you passed as `token:`, so that token needs write access.
 
-## Checkout multiple repos and Push commits
-Should just work as expected.
+In a pull request job, or after the checkout of a tag or a commit id, name the
+branch you push to:
+
+```yaml
+- shell: bash
+  run: git -C src push origin HEAD:refs/heads/my-branch
+```
+
+## Checkout multiple repos and push commits
+Use the action once for each repository, with a `path` of its own. If you set
+`common-path`, set a different one for each repository.
+
+# Tests
+
+Two suites run against real repositories in a temporary directory. They need no
+network:
+
+```
+./test.sh
+./test-scenarios-run.sh
+```
+
+Both run the script under bash. Set `SH=dash` to run it under dash. The second
+one compares its result with `test-scenarios-known.txt`, the list of the cases
+that fail by decision.

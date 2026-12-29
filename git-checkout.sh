@@ -4,6 +4,11 @@
 # command with '|| return 1'; clean is judged by its final git status.
 set -e
 
+# Each of these sends git to another repository than the one it stands in.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+	GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_CONFIG GIT_SHALLOW_FILE \
+	GIT_GRAFT_FILE
+
 usage() {
 	echo Usage: `basename $0` "[--repo REPO_URL] [--ref-dir DIR] [--target-dir DIR] [--target-ref GIT_REF] [--clean] [--debug]"
 	exit 1
@@ -13,8 +18,21 @@ abs_path() {
 	if [ "$MSYSTEM" ]; then
 		cd "$1" && pwd -W
 	else
-		cd "$1" && pwd
+		# -P: check_disjoint compares strings, and a symlink gives one
+		# directory two of them.
+		cd "$1" && pwd -P
 	fi
+}
+
+# A replacement object or a hook puts other files under the right commit id,
+# and relaxed stat settings hide an edited file. The last two are git's own
+# defaults, so a healthy index stays valid. By its path and not as 'command git':
+# in bash 3.2 a command that fails behind 'command' ends the script under
+# 'set -e', also in front of '|| true'.
+GIT_PATH=`command -v git`
+git() {
+	"$GIT_PATH" --no-replace-objects -c core.hooksPath=/dev/null \
+		-c core.trustctime=true -c core.checkStat=default "$@"
 }
 
 gitm() {
@@ -51,15 +69,49 @@ set_git_cfg() {
 	add_refspec '+refs/pull/*/merge:refs/remotes/origin/pull/*/merge'
 }
 
+# The remote and the refspecs are named here as well as in the config: a bare
+# 'git fetch' follows branch.<current>.remote, and a refspec that an included
+# config file adds survives set_git_cfg. Either one leaves origin/X behind and
+# the checkout green on an older commit. Tags are a refspec too: git ignores
+# --prune-tags once a refspec is on the command line. The last one marks a
+# branch named like a pull ref: both land on origin/pull/N/merge, and only the
+# mark tells them apart (see resolve_ref).
+fetch_origin() {
+	gitm "$@" fetch --prune --force --recurse-submodules=no origin \
+		'+refs/heads/*:refs/remotes/origin/*' \
+		'+refs/tags/*:refs/tags/*' \
+		'+refs/pull/*/head:refs/remotes/origin/pull/*/head' \
+		'+refs/pull/*/merge:refs/remotes/origin/pull/*/merge' \
+		'+refs/heads/pull/*:refs/checkout/heads/pull/*'
+}
+
+# Runs a function that handles the token without its trace.
+untraced() {
+	case $- in *x* ) ;; * ) "$@"; return ;; esac
+	set +x
+	"$@"
+	set -- $?
+	set -x
+	return $1
+}
+
+# Git starts filters and other programs of the machine, and they inherit what
+# is exported. The unset comes first: a variable the caller exported stays
+# exported when it gets a new value.
+take_token() {
+	unset CHECKOUT_TOKEN
+	CHECKOUT_TOKEN=$GITHUB_TOKEN
+	unset GITHUB_TOKEN
+}
+
 creds() {
-	echo -n "x-access-token:$GITHUB_TOKEN" | base64 | tr -d '\n'
+	echo -n "x-access-token:$CHECKOUT_TOKEN" | base64 | tr -d '\n'
 }
 
 # The store is shared by every job on the runner, so its token lives in the
-# environment for the fetch only; the target keeps one in its config (see
-# init_target_repo).
+# environment for the fetch only; the target keeps one in its config.
 grant_token_env() {
-	if [ "$URL" = "https://${URL#https://}" ] && [ "$GITHUB_TOKEN" ]; then
+	if [ "$URL" = "https://${URL#https://}" ] && [ "$CHECKOUT_TOKEN" ]; then
 		GIT_CONFIG_COUNT=1
 		GIT_CONFIG_KEY_0=http.extraHeader
 		GIT_CONFIG_VALUE_0="Authorization: basic `creds`"
@@ -67,10 +119,12 @@ grant_token_env() {
 	fi
 }
 
-drop_token_env() {
-	GIT_CONFIG_COUNT=0
-	export GIT_CONFIG_COUNT
-	unset GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+# So that later steps of the job can push, as actions/checkout does with
+# persist-credentials.
+grant_token_config() {
+	if [ "$URL" = "https://${URL#https://}" ] && [ "$CHECKOUT_TOKEN" ]; then
+		git config --replace-all http.extraHeader "Authorization: basic `creds`"
+	fi
 }
 
 is_fs_root() {
@@ -127,72 +181,77 @@ clear_locks() {
 	find "$1" -name '*.lock' -type f -delete 2>/dev/null || true
 }
 
-# Read from the file, not through git: the store may not open at all. Unset or
-# unreadable counts as ours; of several values the last one is judged.
-check_ref_identity() {
-	GURL=`git config --file "$REF_DIR/config" --get remote.origin.url 2>/dev/null` || GURL=
-	[ "$GURL" ] || return 0
-	same_repo "$GURL" "$URL" && return 0
-	echo "Error: $REF_DIR belongs to $GURL, not $URL" && exit 1
+refuse() {
+	echo "Error: $1" && exit 1
+}
+
+# The directory of another repository is not ours to repair. Read from the file:
+# the repository may not open at all. No url counts as ours.
+check_url() {
+	GURL=`git config --file "$1/config" --get remote.origin.url 2>/dev/null` || return 0
+	[ -z "$GURL" ] || same_repo "$GURL" "$URL" || refuse "$1 belongs to $GURL, not $URL"
 }
 
 # 'init --bare' over a live store rewrites the files a full disk leaves torn
 # and touches no object, so it runs every time rather than after a diagnosis.
 ref_steps() {
+	# git would write through a symlink. objects may be one, to another disk.
+	LINKS=`find . -path ./objects -prune -o -type l -print` || return 1
+	[ -z "$LINKS" ] || return 1
 	clear_locks .
 	git init --bare || return 1
+	# With a HEAD git cannot read this is no repository to it, and the commands
+	# below would work on the next one up the path.
+	git rev-parse --resolve-git-dir . >/dev/null || return 1
 	set_git_cfg || return 1
 	# A token an older version of this script left in the store.
 	git config --unset-all http.extraHeader 2>/dev/null || true
-	gitm -c gc.auto=0 fetch --prune --prune-tags --tags --force || return 1
+	fetch_origin -c gc.auto=0 || return 1
 	return 0
 }
 
-# Asked before a store is deleted: during an outage the whole fleet would
-# otherwise delete its stores and fail to clone them back.
-probe_remote() {
-	git ls-remote --exit-code "$URL" HEAD >/dev/null 2>&1
+# In a shell of its own: the token leaves the environment with it.
+fetch_store() (
+	cd "$1" && untraced grant_token_env && ref_steps
+)
+
+# The new store is cloned beside the old one: an origin that is down, or that
+# lists its refs and then sends no pack, costs no store.
+reclone_store() {
+	SWAP=`mktemp -d "$REF_DIR.XXXXXX"` || exit 1
+	# mktemp closes its directory to other users; the store must not be.
+	mkdir "$SWAP/new" || exit 1
+	if ! fetch_store "$SWAP/new"; then
+		rm -rf "$SWAP"
+		refuse "$URL not answering with a clone; keeping $REF_DIR"
+	fi
+	echo "SELF-HEAL: store reclone $REF_DIR"
+	rm -rf "$REF_DIR" || exit 1
+	mv "$SWAP/new" "$REF_DIR" || exit 1
+	rmdir "$SWAP"
+	SWAPPED=1
 }
 
 ref_repo() {
-	SAVED_PWD=$PWD
-	REINIT=
-	if [ -d "$REF_DIR/objects" ] || [ -d "$REF_DIR/refs" ]; then
-		check_ref_identity
-		[ "`git -C "$REF_DIR" rev-parse --is-bare-repository 2>/dev/null`" = true ] || REINIT=1
-	elif [ "`find "$REF_DIR" -mindepth 1 -maxdepth 1`" ]; then
-		echo "Error: not a repository store: $REF_DIR" && exit 1
-	fi
-	grant_token_env
-	cd "$REF_DIR"
-	if ! ref_steps; then
-		cd "$SAVED_PWD"
-		probe_remote || { echo "Error: $URL not answering; keeping $REF_DIR" && exit 1; }
-		echo "SELF-HEAL: store reclone $REF_DIR"
-		rm -rf "$REF_DIR"
-		mkdir -p "$REF_DIR"
-		cd "$REF_DIR"
-		ref_steps || exit 1
-	elif [ "$REINIT" ]; then
-		echo "SELF-HEAL: store reinit $REF_DIR"
-	fi
-	drop_token_env
-	cd "$SAVED_PWD"
+	SWAPPED=
+	[ -d "$REF_DIR/objects" ] || [ -d "$REF_DIR/refs" ] || [ -z "`find "$REF_DIR" -mindepth 1 -maxdepth 1`" ] ||
+		refuse "not a repository store: $REF_DIR"
+	fetch_store "$REF_DIR" || reclone_store
 }
 
-# A checkout of another repository: its .git is not ours to recreate.
-check_target_identity() {
-	[ -f .git/config ] || return 0
-	GURL=`git config --file .git/config --get remote.origin.url 2>/dev/null` || GURL=
-	[ "$GURL" ] || return 0
-	same_repo "$GURL" "$URL" && return 0
-	echo "Error: $TARGET_DIR belongs to $GURL, not $URL" && exit 1
+# The git dir is the .git of this directory and the work tree starts here: not
+# a repository further up the path, nor a work tree the config names.
+git_is_here() {
+	[ "`git rev-parse --git-dir --show-cdup`" = .git ]
 }
 
 # Nothing in a target's .git is worth saving - HEAD, branches and index come
 # back from origin and the store; the work tree is never touched.
 init_target_repo() {
-	if [ -d .git ] && git rev-parse --resolve-git-dir .git >/dev/null 2>&1 &&
+	# A stale config.lock would stop init and the config writes below.
+	clear_locks .git
+	# git would write through a symlink.
+	if [ -d .git ] && [ -z "`find .git -type l`" ] && git_is_here 2>/dev/null &&
 		[ "`git config --get remote.origin.url 2>/dev/null`" ]; then
 		:
 	else
@@ -201,20 +260,14 @@ init_target_repo() {
 		rm -rf .git
 		REBUILT=1
 	fi
-	# A stale config.lock would stop init and the config writes below.
-	clear_locks .git
 	git init
+	git_is_here || { echo "Error: git does not work on $TARGET_DIR/.git" && exit 1; }
 	set_git_cfg
 	# Rewritten every run: the file goes with the .git that held it, and a
 	# store the caller moved is the caller's decision, not a mismatch.
 	echo "$REF_DIR"/objects > .git/objects/info/alternates
-	# Kept in the target's config so later steps can push, as actions/checkout
-	# does with persist-credentials.
 	git config --unset-all http.extraHeader 2>/dev/null || true
-	if [ "$URL" = "https://${URL#https://}" ] && [ "$GITHUB_TOKEN" ]; then
-		git config --replace-all http.extraHeader "Authorization: basic `creds`"
-	fi
-	return 0
+	untraced grant_token_config
 }
 
 clean() {
@@ -247,23 +300,70 @@ EOF
 	return 0
 }
 
+# pull/N/head or pull/N/merge, N all digits.
+is_pull() {
+	case "$1" in pull/*/head | pull/*/merge ) ;; * ) return 1 ;; esac
+	PULL=${1#pull/}
+	case "${PULL%/*}" in "" | *[!0-9]* ) return 1 ;; esac
+	return 0
+}
+
 # Only origin says what a name means: 'git checkout X' would take a local
-# branch left by an earlier run after X was deleted upstream.
+# branch left by an earlier run after X was deleted upstream. VALUE is the id
+# the name stands for, known also where the object behind it does not read; then
+# this returns 1. A wrong request ends the run.
 resolve_ref() {
-	if git show-ref --verify --quiet "refs/remotes/origin/$TARGET_REF"; then
-		RESOLVED=refs/remotes/origin/$TARGET_REF
+	VALUE=
+	# A full ref is that ref or nothing: a branch deleted before a rerun must
+	# not become the tag of its name. A plain pull/N/merge is a pull request
+	# too. Any other plain name is a branch, then a tag, then an id.
+	BRANCH=$TARGET_REF
+	TAG=$TARGET_REF
+	if is_pull "${TARGET_REF#refs/}"; then
+		BRANCH=${TARGET_REF#refs/} TAG=
+		git show-ref --verify --quiet "refs/checkout/heads/$BRANCH" &&
+			echo "Error: $BRANCH is a branch on the remote, not a pull request" && exit 1
+	else
+		case "$TARGET_REF" in
+			refs/heads/pull/* )
+				BRANCH=${TARGET_REF#refs/heads/} TAG=
+				git show-ref --verify --quiet "refs/checkout/heads/$BRANCH" || BRANCH= ;;
+			refs/heads/* ) BRANCH=${TARGET_REF#refs/heads/} TAG= ;;
+			refs/tags/* ) BRANCH= TAG=${TARGET_REF#refs/tags/} ;;
+			refs/* ) BRANCH= TAG= ;;
+		esac
+	fi
+	if [ "$BRANCH" ] && VALUE=`git show-ref --verify --hash "refs/remotes/origin/$BRANCH" 2>/dev/null`; then
+		RESOLVED=refs/remotes/origin/$BRANCH
 		return 0
 	fi
-	if git show-ref --verify --quiet "refs/tags/$TARGET_REF"; then
-		RESOLVED=refs/tags/$TARGET_REF
-		return 0
+	if [ "$TAG" ] && VALUE=`git show-ref --verify --hash "refs/tags/$TAG" 2>/dev/null`; then
+		RESOLVED=refs/tags/$TAG
+		# A tag can name a blob or a tree, and that is a wrong request. A tag
+		# whose object cannot be read is damage, and goes to the repair.
+		TYPE=`git cat-file -t "$RESOLVED^{}" 2>/dev/null` || return 1
+		[ "$TYPE" = commit ] && return 0
+		echo "Error: target ref is not a commit: $TARGET_REF" && exit 1
 	fi
 	# rev-parse resolves a ref before an object id, so an id is only looked up
-	# for an all-hex name, where a leftover local branch is improbable.
+	# for an all-hex name, and the name must begin the id it resolves to: a
+	# local branch 'cafe' left by an earlier run resolves to an id that does not.
 	case "$TARGET_REF" in
 		"" | *[!0-9a-fA-F]* ) ;;
-		* ) RESOLVED=`git rev-parse --verify --quiet "$TARGET_REF^{commit}"` &&
-			[ "$RESOLVED" ] && return 0 ;;
+		* ) LOWER=`echo "$TARGET_REF" | tr A-F a-f`
+			# As a commit first: that is how git tells a short commit id
+			# from a blob's. As it stands next: the id of a tag object.
+			for SPEC in "$TARGET_REF^{commit}" "$TARGET_REF"; do
+				ID=`git rev-parse --verify --quiet "$SPEC"` || ID=
+				case "$ID" in "$LOWER"* )
+					VALUE=$ID
+					RESOLVED=`git rev-parse --verify --quiet "$ID^{commit}"` &&
+						[ "$RESOLVED" ] && return 0 ;;
+				esac
+			done
+			# No commit to read. If origin leads to this id it is damage;
+			# the walk lists the id, or names it as what stopped it.
+			[ "$VALUE" ] && git rev-list --remotes --tags 2>&1 | grep -q "$VALUE" && return 1 ;;
 	esac
 	echo "Error: target ref does not exist: $TARGET_REF" && exit 1
 }
@@ -272,9 +372,12 @@ resolve_ref() {
 # modified. -B from origin/X, not from the commit id: that sets
 # branch.X.remote/merge, which is what makes a bare 'git push' later work.
 checkout() {
+	# git 2.43 answers a root tree it cannot read with an empty index, an
+	# empty work tree and exit 0; fixed upstream in February 2024.
+	git cat-file -p "$RESOLVED^{tree}" >/dev/null 2>&1 || return 1
 	case "$RESOLVED" in
 		refs/remotes/origin/* )
-			git checkout --force -B "$TARGET_REF" "$RESOLVED" || return 1 ;;
+			git checkout --force -B "${RESOLVED#refs/remotes/origin/}" "$RESOLVED" || return 1 ;;
 		* )
 			git checkout --force "$RESOLVED" || return 1 ;;
 	esac
@@ -282,16 +385,30 @@ checkout() {
 	# checkout returns 0 on an older commit. Peeled: an annotated tag is an
 	# object of its own.
 	HAVE=`git rev-parse HEAD` || return 1
-	WANT=`git rev-parse "$RESOLVED^{commit}"` || return 1
+	WANT=`git rev-parse "$EXPECTED^{commit}"` || return 1
 	[ "$HAVE" = "$WANT" ] && return 0
 	echo "Error: HEAD is $HAVE, expected $WANT"
 	return 1
 }
 
+# EXPECTED is what the ref was when this run first saw it, and a repair works
+# for that commit only. LOCAL: this attempt fetched and found the same, so what
+# fails after that is on this machine.
 target_steps() {
-	gitm fetch --prune --prune-tags --tags --force --recurse-submodules=no || return 1
+	LOCAL=
+	fetch_origin || return 1
 	# Before clean: a typo in 'ref:' must not cost the caller their build dir.
-	[ "$TARGET_REF" ] && resolve_ref
+	if [ "$TARGET_REF" ]; then
+		READS=1
+		resolve_ref || READS=
+		EXPECTED=${EXPECTED:-$VALUE}
+		[ "$VALUE" = "$EXPECTED" ] || refuse "$TARGET_REF moved from $EXPECTED to $VALUE during this run"
+		LOCAL=1
+		[ "$READS" ] || return 1
+	fi
+	# A sparse checkout leaves tracked files unwritten at exit 0; a new .git has
+	# no patterns. The key alone, set for the whole machine, is harmless.
+	[ "`git config --bool core.sparseCheckout`" = true ] && [ -e .git/info/sparse-checkout ] && return 1
 	if [ "$CLEAN" ]; then
 		clean || return 1
 	fi
@@ -299,31 +416,64 @@ target_steps() {
 	return 0
 }
 
+# Can the store not hand out the wanted commit? Read in the store itself, which
+# was fetched in this run: the target may not have got as far as its refs. A
+# torn blob is an 'error:' line at exit 0. Only after a failure: 18 seconds on a
+# Chromium tree.
+store_damaged() {
+	(
+		LC_ALL=C
+		export LC_ALL
+		cd "$REF_DIR" || exit 1
+		resolve_ref || exit 0
+		BAD=`git rev-list --objects --verify-objects --no-walk "$RESOLVED" 2>&1 >/dev/null` || exit 0
+		printf '%s\n' "$BAD" | grep -q '^error:'
+	) >/dev/null
+}
+
+# The repairs, the cheapest first, each done once in a run and followed by the
+# same steps.
+repair_target() {
+	# A target's .git is references into the store's objects; after a store
+	# reclone they can point at nothing, and fetch, clean and checkout fail
+	# against a healthy store - on this run and on every next one.
+	if [ -z "$REBUILT" ]; then
+		rm -rf .git
+		init_target_repo
+		target_steps && return 0
+	fi
+	if store_damaged; then
+		[ "$SWAPPED" ] && refuse "$REF_DIR is damaged again after a new clone"
+		reclone_store
+		target_steps && return 0
+	fi
+	# What is left sits in the work tree, unless the last attempt got no data.
+	[ "$LOCAL" ] || exit 1
+	echo "SELF-HEAL: target reclone $TARGET_DIR"
+	# The directory stays, it can be a mount point.
+	find "$TARGET_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+	# Left are directories without write permission. Not chmod -R: a file can
+	# be a hard link to somebody's.
+	find "$TARGET_DIR" -mindepth 1 -type d -exec chmod u+rwx {} \; || true
+	find "$TARGET_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} + || true
+	init_target_repo
+	target_steps || exit 1
+}
+
 target_repo() {
 	SAVED_PWD=$PWD
 	cd "$TARGET_DIR"
-	# A .git symlink resolves into another checkout, whose HEAD and index the
-	# commands below would move; -d follows it. Only the link goes.
-	[ -L .git ] && rm -f .git
-	check_target_identity
 	REBUILT=
+	EXPECTED=
 	init_target_repo
-	if ! target_steps; then
-		# The one repeat: a target's .git is references into the store's
-		# objects; after a store reclone they can point at nothing, and
-		# fetch, clean and checkout fail against a healthy store - on this
-		# run and on every next one.
-		[ "$REBUILT" ] && exit 1
-		rm -rf .git
-		REBUILT=1
-		init_target_repo
-		target_steps || exit 1
-	fi
+	target_steps || repair_target
 	cd "$SAVED_PWD"
 }
 
 
 [ $# -eq 0 ] && usage
+
+untraced take_token
 
 URL=
 REF_DIR=
@@ -389,6 +539,9 @@ if [ "$TARGET_DIR" ]; then
 	TARGET_DIR=$DIR_ABS
 	check_disjoint
 fi
+# Before the first write to either.
+check_url "$REF_DIR"
+[ "$TARGET_DIR" ] && check_url "$TARGET_DIR/.git"
 
 ref_repo
 

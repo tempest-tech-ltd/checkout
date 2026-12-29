@@ -40,7 +40,14 @@ jobs:
           GIT_FETCH_DELAY: 1
         run: ./test.sh
 
-  # The suite exercises git-checkout.sh directly; this leg exercises the
+      # Not hidden by a red step before it.
+      - name: Run the scenario tests
+        if: ${{ !cancelled() }}
+        env:
+          SH: ${{ matrix.shell }}
+        run: ./test-scenarios-run.sh
+
+  # The suites exercise git-checkout.sh directly; this leg exercises the
   # composite wrapper itself - input plumbing, default-ref derivation, the
   # command construction.
   smoke:
