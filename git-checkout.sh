@@ -11,7 +11,9 @@ abs_path() {
 	if [ "$MSYSTEM" ]; then
 		cd "$1" && pwd -W
 	else
-		cd "$1" && pwd
+		# -P: check_disjoint compares strings, and a symlink gives one
+		# directory two of them.
+		cd "$1" && pwd -P
 	fi
 }
 
@@ -47,6 +49,42 @@ set_git_cfg() {
 	add_refspec '+refs/pull/*/merge:refs/remotes/origin/pull/*/merge'
 }
 
+is_fs_root() {
+	case "$1" in
+		"" | / | // | ?:[/\\] | ?:[/\\][/\\] ) return 0 ;;
+		//*/*/* ) return 1 ;;
+		//* ) return 0 ;;
+	esac
+	return 1
+}
+
+# A '..' in a path that does not exist yet resolves elsewhere once the dirs
+# above it appear: 'base/keep/new/..' is 'base/keep', somebody else's.
+prepare_dir() {
+	is_fs_root "$1" && echo "Error: unsafe repository directory: '$1'" && exit 1
+	if [ ! -d "$1" ]; then
+		# Both separators: Win32 collapses '\..' the same way.
+		case "$1" in
+			.. | ../* | */.. | */../* | \
+			..\\* | *\\.. | *\\..\\* | */..\\* | *\\../* )
+				echo "Error: '..' is not allowed in a path that does not exist yet: '$1'" && exit 1 ;;
+		esac
+	fi
+	mkdir -p "$1"
+	DIR_ABS=`abs_path "$1"`
+	is_fs_root "$DIR_ABS" && echo "Error: unsafe repository directory: '$1' resolves to '$DIR_ABS'" && exit 1
+	return 0
+}
+
+# Neither dir may contain the other: a store inside a work tree is removed by
+# clean as untracked, and a target inside the store is walked by the lock sweep.
+check_disjoint() {
+	[ "$REF_DIR" = "$TARGET_DIR" ] && echo "Error: reference and target dirs are the same: $REF_DIR" && exit 1
+	case "$TARGET_DIR" in "$REF_DIR"/* ) echo "Error: target dir $TARGET_DIR is inside reference dir $REF_DIR" && exit 1 ;; esac
+	case "$REF_DIR" in "$TARGET_DIR"/* ) echo "Error: reference dir $REF_DIR is inside target dir $TARGET_DIR" && exit 1 ;; esac
+	return 0
+}
+
 # The stored url may lack the '.git' this script appends, and on git-bash git
 # stores the windows spelling of a posix path - one directory, two strings.
 same_repo() {
@@ -72,7 +110,6 @@ check_url() {
 }
 
 clone_ref_repo() {
-	mkdir -p "$REF_DIR"
 	cd "$REF_DIR"
 	git init --bare
 	git remote add origin "$URL"
@@ -89,26 +126,23 @@ update_ref_repo() {
 }
 
 clone_target_repo() {
-	ABS_REF_DIR=$(abs_path "$REF_DIR")
-	mkdir -p "$TARGET_DIR"
 	cd "$TARGET_DIR"
 	git init
 	git remote add origin "$URL"
 	set_git_cfg
-	echo "$ABS_REF_DIR"/objects > .git/objects/info/alternates
+	echo "$REF_DIR"/objects > .git/objects/info/alternates
 	gitm fetch --prune --prune-tags --tags --force
 	cd - > /dev/null
 }
 
 update_target_repo() {
-	ABS_REF_DIR=$(abs_path "$REF_DIR")
 	SAVPWD=$PWD
 	cd "$TARGET_DIR"
 	set_git_cfg
 	if [ -s .git/objects/info/alternates ]; then
 		GREF_DIR=$(dirname `cat .git/objects/info/alternates`)
-		if [ "$ABS_REF_DIR" != "$GREF_DIR" ]; then
-			echo Error: ref-dir mismatch $ABS_REF_DIR vs $GREF_DIR && exit 1
+		if [ "$REF_DIR" != "$GREF_DIR" ]; then
+			echo Error: ref-dir mismatch $REF_DIR vs $GREF_DIR && exit 1
 		fi
 	fi
 	gitm fetch --prune --prune-tags --tags --force --recurse-submodules=no
@@ -216,11 +250,19 @@ case "$GIT_FETCH_DELAY" in '' | *[!0-9]* ) ;; * ) FETCH_DELAY=$GIT_FETCH_DELAY ;
 [ -z "$REF_DIR" ] && echo Error: reference dir required && usage
 [ "$TARGET_REF" ] && [ -z "$TARGET_DIR" ] && echo Error: --target-ref requires --target-dir && usage
 
+prepare_dir "$REF_DIR"
+REF_DIR=$DIR_ABS
+if [ "$TARGET_DIR" ]; then
+	prepare_dir "$TARGET_DIR"
+	TARGET_DIR=$DIR_ABS
+	check_disjoint
+fi
 # Before the first write to either.
 check_url "$REF_DIR"
 [ "$TARGET_DIR" ] && check_url "$TARGET_DIR/.git"
 
-if [ -d "$REF_DIR" ]; then
+# Both directories exist now; a new one is empty.
+if [ "$(ls -A "$REF_DIR")" ]; then
 	update_ref_repo
 else
 	clone_ref_repo
@@ -228,7 +270,7 @@ fi
 
 if [ -z "$TARGET_DIR" ]; then
 	:
-elif [ -d "$TARGET_DIR" ]; then
+elif [ "$(ls -A "$TARGET_DIR")" ]; then
 	update_target_repo
 	[ "$CLEAN" ] && clean
 else
