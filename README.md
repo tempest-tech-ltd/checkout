@@ -109,21 +109,26 @@ output is gone.
 
 # What is not deleted
 
-In these cases the run fails, and it does not delete the common repository or
-the files in the checkout. Two things can have happened before it stops: a
-repair step from the list above, and the normal work of `clean: true`.
+In these cases the run fails before it writes to either directory:
 
-- The ref does not exist, or it does not lead to a commit.
-- The server does not answer, or it answers and sends no data. A fetch is tried
-  five times, with a pause after each try. If all five fail, the next repair
-  step fetches again and has five tries too: for the common repository that is
-  a new clone, which is dropped when it fails. With the server away these pauses
-  add up to about two minutes.
-- The branch or tag moves or disappears while a repair is running. The next run
-  takes the new commit.
-- The config of `path` or `common-path` names another origin.
+- The config of `path` or `common-path` names another origin. A config that git
+  cannot read does not count: such a directory is repaired.
 - `common-path` has files in it, and neither a folder `objects` nor a folder
   `refs`.
+
+In these cases the run fails and does not empty the checkout directory. An
+earlier repair step can have replaced `.git` or the common repository by then,
+and `clean: true` can have done its normal work:
+
+- The ref does not exist, or it does not lead to a commit.
+- The ref means another commit after a repair step than before it. The next run
+  takes the new commit.
+- The server does not answer, or it answers and sends no data. The common
+  repository is not replaced then. A fetch is tried five times, with a pause
+  after each try. If all five fail, the next repair step fetches again and has
+  five tries too: for the common repository that is a new clone, which is
+  dropped when it fails. With the server away these pauses add up to about two
+  minutes.
 
 **Both directories belong to the action.** The origin in the config is all it
 looks at. A repository without an origin, a linked worktree or a submodule given
