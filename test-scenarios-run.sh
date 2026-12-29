@@ -11,7 +11,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 CASES=84
 R=$(mktemp -d) || exit 1
 
-TEST_RESULTS_DIR=$R bash "$HERE/test-scenarios.sh"
+TEST_RESULTS_DIR=$R bash "$HERE/test-scenarios.sh" < /dev/null
 RC=$?
 echo
 
