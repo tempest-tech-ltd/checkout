@@ -271,6 +271,16 @@ borrows() {
 t "a new checkout copies no objects" borrows new
 t "a checkout that lost its link to the store copies none either" borrows
 
+# A power loss can empty the files that a run wrote last. A checkout without its
+# config is known by its link to the store, so an update leaves that file alone.
+link_stays() {
+	ours; run main; right main; touch -t 200101010101 src/.git/objects/info/alternates mtime
+	advance; run main; right main
+	[ ! src/.git/objects/info/alternates -nt mtime ] || fail "the link to the store was written again"
+	: > src/.git/config; run main; right main; kept
+}
+t "an update leaves the link to the store, and with it a lost config is repaired" link_stays
+
 env_vars() {
 	ours; git clone -q origin.git theirs; : > theirs/.git/grafts; echo x > theirs/.git/shallow; advance
 	local d=$W/theirs/.git
