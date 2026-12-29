@@ -327,7 +327,7 @@ lost_head() {
 }
 t "a checkout on a commit that nobody has any more" lost_head
 
-stores() { find . -type d -name objects | sort; }
+stores() { find . -type d -name objects | sort; ls -d store.git*; }
 new_store() {
 	ours; printf '[' > store.git/config; mkdir plain; stores > before
 	STORE=store.git/ run main; right main; kept; git -C store.git fsck
@@ -485,6 +485,7 @@ refused_first() {
 	[ -z "$(ls -A none.git 2>/dev/null)" ] || fail "a store was made"
 }
 t "no store is made for a checkout of another url" refused_first
+t "a store of another url" theirs store bare "git -C bare config remote.origin.url $URL2"
 
 # Metadata that is a link into another repository: git would write through it.
 link() {
