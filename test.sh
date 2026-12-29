@@ -57,6 +57,14 @@ refused() {
 	[ "$RC" != 0 ] && [ "$3" = "$(state "$2")" ] && ok "$1 (rc=$RC)" || bad "$1 (rc=$RC, or the checkout changed)"
 }
 
+# Every file and link under $1, .git included, for a directory that is not ours
+# to touch. $2 is a path inside it to leave out.
+snapshot() {
+	( cd "$1" && find . -path "./${2:-/}" -prune -o -type f -exec cksum {} + | sort -k3
+	  find . -path "./${2:-/}" -prune -o -type l -print | sort | while read -r L; do echo "$L -> $(readlink "$L")"; done )
+}
+untouched() { [ "$3" = "$(snapshot "$2" "${4:-}")" ] && ok "$1" || bad "$1"; }
+
 RUN() { local wd=$1; shift; OUT=$(cd "$wd" && "$SH" "$SCRIPT" "$@" 2>&1); RC=$?; }
 
 # --- an origin with a couple of commits, and a work area ------------------
@@ -638,6 +646,64 @@ printf '%s\n' "$W/refC.git/objects" > "$W/srcA/.git/objects/info/alternates"
 RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcA --target-ref main
 rc_is "an alternates naming another store" 0
 is_path "  is rewritten to the store that was asked for" "$W/ref.git/objects" "$(cat "$W/srcA/.git/objects/info/alternates" 2>/dev/null)"
+
+# --- git runs in a known environment ------------------------------------
+git clone -q "$T/origin.git" "$T/decoy"
+echo '#' > "$T/decoy/.git/grafts"
+BEFORE=$(snapshot "$T/decoy")
+D=$T/decoy/.git
+for VARS in "GIT_DIR=$D GIT_WORK_TREE=$T/decoy GIT_INDEX_FILE=$D/index" "GIT_INDEX_FILE=$D/index" "GIT_COMMON_DIR=$D" \
+	"GIT_OBJECT_DIRECTORY=$D/objects" "GIT_ALTERNATE_OBJECT_DIRECTORIES=$D/objects" "GIT_NAMESPACE=x" "GIT_CONFIG=$D/config" \
+	"GIT_SHALLOW_FILE=$D/shallow" "GIT_GRAFT_FILE=$D/grafts"; do
+	NAME=${VARS%%=*}
+	advance "$NAME"
+	# shellcheck disable=SC2086 # one word for each variable
+	OUT=$(cd "$W" && env $VARS "$SH" "$SCRIPT" "${ARGS[@]}" --clean 2>&1); RC=$?
+	rc_is "an inherited $NAME" 0
+	holds "$W/src" main && ok "  does not change the files" || bad "  does not change the files"
+	is  "  nor what git reads there afterwards" "" "$(git -C "$W/src" status --porcelain 2>&1)"
+	untouched "  nor the repository it names" "$T/decoy" "$BEFORE"
+done
+
+mkdir -p "$T/hooks"
+for DIR in "$W/src/.git/hooks" "$T/hooks"; do
+	printf '#!/bin/sh\necho WRONG > "%s/a"\n' "$W/src" > "$DIR/post-checkout"; chmod +x "$DIR/post-checkout"
+	[ "$DIR" = "$T/hooks" ] && git -C "$W/src" config core.hooksPath "$DIR"
+	advance "hook-$(basename "$(dirname "$DIR")")"
+	RUN "$W" "${ARGS[@]}" --clean;        rc_is "a post-checkout hook in $(basename "$(dirname "$DIR")")" 0
+	holds "$W/src" main && ok "  does not run" || bad "  does not run"
+	rm "$DIR/post-checkout"
+done
+git -C "$W/src" config --unset core.hooksPath
+
+git -C "$W/src" replace HEAD HEAD~1
+RUN "$W" "${ARGS[@]}" --clean;                rc_is "a replacement for the wanted commit" 0
+holds "$W/src" main && ok "  is not what gets checked out" || bad "  is not what gets checked out"
+git -C "$W/src" replace -d "$(git -C "$W/src" rev-parse HEAD)" >/dev/null
+
+# Same size, same mtime: only the ctime shows the edit, and windows has none.
+if [ -z "${MSYSTEM:-}" ]; then
+	git -C "$W/src" config core.trustctime false; git -C "$W/src" config core.checkStat minimal
+	touch -t 200101010101 "$W/src/sub/b"; git -C "$W/src" update-index --refresh >/dev/null
+	touch -r "$W/src/sub/b" "$T/mtime"; sleep 1
+	echo STEADY > "$W/src/sub/b"; touch -r "$T/mtime" "$W/src/sub/b"
+	RUN "$W" "${ARGS[@]}";                rc_is "an edit that relaxed stat settings hide" 0
+	is  "  is undone" steady "$(cat "$W/src/sub/b")"
+	git -C "$W/src" config --unset core.trustctime; git -C "$W/src" config --unset core.checkStat
+else
+	skip "an edit that relaxed stat settings hide (no ctime here)"
+fi
+
+# The other side of it: a build tool goes by mtime.
+for CLEANARG in "" --clean; do
+	touch -t 200101010101 "$W/src/sub/b"; git -C "$W/src" update-index --refresh >/dev/null
+	touch -r "$W/src/sub/b" "$T/mtime"; touch -t 200201010101 "$W/src/.git/index"
+	advance "mtime$CLEANARG"
+	RUN "$W" "${ARGS[@]}" $CLEANARG;      rc_is "an update${CLEANARG:+ with $CLEANARG}" 0
+	is  "  brings the changed file" "mtime$CLEANARG" "$(cat "$W/src/a")"
+	[ "$W/src/sub/b" -nt "$T/mtime" ] || [ "$W/src/sub/b" -ot "$T/mtime" ] \
+	    && bad "  and does not rewrite an unchanged one" || ok "  and does not rewrite an unchanged one"
+done
 
 # --- the token: kept where the next step needs it, nowhere else ---------
 # The store and the target are fetched over https so the token applies, and
