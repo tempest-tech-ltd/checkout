@@ -82,15 +82,33 @@ fetch_origin() {
 		'+refs/heads/pull/*:refs/checkout/heads/pull/*'
 }
 
+# Runs a function that handles the token without its trace.
+untraced() {
+	case $- in *x* ) ;; * ) "$@"; return ;; esac
+	set +x
+	"$@"
+	set -- $?
+	set -x
+	return $1
+}
+
+# Git starts filters and other programs of the machine, and they inherit what
+# is exported. The unset comes first: a variable the caller exported stays
+# exported when it gets a new value.
+take_token() {
+	unset CHECKOUT_TOKEN
+	CHECKOUT_TOKEN=$GITHUB_TOKEN
+	unset GITHUB_TOKEN
+}
+
 creds() {
-	echo -n "x-access-token:$GITHUB_TOKEN" | base64 | tr -d '\n'
+	echo -n "x-access-token:$CHECKOUT_TOKEN" | base64 | tr -d '\n'
 }
 
 # The store is shared by every job on the runner, so its token lives in the
-# environment for the fetch only; the target keeps one in its config (see
-# init_target_repo).
+# environment for the fetch only; the target keeps one in its config.
 grant_token_env() {
-	if [ "$URL" = "https://${URL#https://}" ] && [ "$GITHUB_TOKEN" ]; then
+	if [ "$URL" = "https://${URL#https://}" ] && [ "$CHECKOUT_TOKEN" ]; then
 		GIT_CONFIG_COUNT=1
 		GIT_CONFIG_KEY_0=http.extraHeader
 		GIT_CONFIG_VALUE_0="Authorization: basic `creds`"
@@ -102,6 +120,14 @@ drop_token_env() {
 	GIT_CONFIG_COUNT=0
 	export GIT_CONFIG_COUNT
 	unset GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+}
+
+# So that later steps of the job can push, as actions/checkout does with
+# persist-credentials.
+grant_token_config() {
+	if [ "$URL" = "https://${URL#https://}" ] && [ "$CHECKOUT_TOKEN" ]; then
+		git config --replace-all http.extraHeader "Authorization: basic `creds`"
+	fi
 }
 
 is_fs_root() {
@@ -249,7 +275,7 @@ reclone_store() {
 	SWAP=`mktemp -d "$REF_DIR.XXXXXX"` || exit 1
 	# mktemp closes its directory to other users; the store must not be.
 	mkdir "$SWAP/new" || exit 1
-	if ! ( cd "$SWAP/new" && grant_token_env && ref_steps ); then
+	if ! ( cd "$SWAP/new" && untraced grant_token_env && ref_steps ); then
 		rm -rf "$SWAP"
 		refuse "$URL not answering with a clone; keeping $REF_DIR"
 	fi
@@ -276,7 +302,7 @@ ref_repo() {
 	if [ -d "$REF_DIR/objects" ] || [ -d "$REF_DIR/refs" ]; then
 		[ "`git -C "$REF_DIR" rev-parse --is-bare-repository 2>/dev/null`" = true ] || REINIT=1
 	fi
-	grant_token_env
+	untraced grant_token_env
 	cd "$REF_DIR"
 	if ! ref_steps; then
 		drop_token_env
@@ -330,13 +356,8 @@ init_target_repo() {
 	# Rewritten every run: the file goes with the .git that held it, and a
 	# store the caller moved is the caller's decision, not a mismatch.
 	echo "$REF_DIR"/objects > .git/objects/info/alternates
-	# Kept in the target's config so later steps can push, as actions/checkout
-	# does with persist-credentials.
 	git config --unset-all http.extraHeader 2>/dev/null || true
-	if [ "$URL" = "https://${URL#https://}" ] && [ "$GITHUB_TOKEN" ]; then
-		git config --replace-all http.extraHeader "Authorization: basic `creds`"
-	fi
-	return 0
+	untraced grant_token_config
 }
 
 clean() {
@@ -546,6 +567,8 @@ target_repo() {
 
 
 [ $# -eq 0 ] && usage
+
+untraced take_token
 
 URL=
 REF_DIR=

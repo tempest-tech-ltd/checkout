@@ -1193,23 +1193,42 @@ rc_is "the next run, with no token at all" 0
 is  "  takes the last one out of the target config" "" \
     "$(git config --file "$W/srcK/.git/config" --get http.extraHeader || true)"
 
-# The store a repair clones needs the token too, and nothing around it does.
+# The store a repair clones needs the token too, and nothing around it does. The
+# action always passes --debug, and a filter is a program git starts: neither
+# may show the token. 'main' goes through every repair, the last one because
+# checkout fails for as long as 'untracked' is there.
 printf '[url "%s"]\n\tinsteadOf = https://example.invalid/small.git\n' "$S" > "$T/gitconfig"
+printf '[core]\n\tattributesFile = %s/attributes\n[filter "see"]\n\tclean = cat\n\tsmudge = %s/see\n\trequired\n' \
+    "$(abspath "$T")" "$T" >> "$T/gitconfig"
+echo 'a filter=see' > "$T/attributes"
+printf '#!/bin/sh\necho "[${GITHUB_TOKEN-}|${CHECKOUT_TOKEN-}]" >> "%s/seen"\ncat\n' "$T" > "$T/see"; chmod +x "$T/see"
+# traced <times> <command>: how often the trace has it, at least.
+traced() { [ "$(echo "$OUT" | grep -c "^+* $2")" -ge "$1" ] && ok "  the trace still has '$2'" || bad "  the trace still has '$2' (not $1 times)"; }
 rm -rf "$W/refX.git" "$W/srcX" "$T/sent"
 for REF in old main; do
-	[ $REF = old ] || { hurt torn "$(id main:a)"
+	[ $REF = old ] || { hurt torn "$(id main:a)"; touch "$W/srcX/untracked"
 		shim git <<-EOF
-			case "\$PWD \$*" in */new" "*" fetch "* ) echo "\${GIT_CONFIG_VALUE_0:-}" >> "$T/sent" ;; esac
+			case "\$PWD \$*" in
+				*/new" "*" fetch "* ) echo "\${GIT_CONFIG_VALUE_0:-}" >> "$T/sent" ;;
+				*/srcX" "*" checkout "* ) [ ! -e untracked ] || exit 1 ;;
+			esac
 		EOF
 		shim mv <<-EOF
 			echo "moved with \${GIT_CONFIG_VALUE_0:-nothing}" >> "$T/sent"
 		EOF
 	}
-	GIT_CONFIG_GLOBAL=$T/gitconfig GITHUB_TOKEN=ghs_TOKENVALUE GIT_FETCH_RETRIES=1 SHIMMED "$W" \
-	    --repo https://example.invalid/small.git --ref-dir refX.git --target-dir srcX --target-ref $REF
+	GIT_CONFIG_GLOBAL=$T/gitconfig GITHUB_TOKEN=ghs_TOKENVALUE CHECKOUT_TOKEN=ghs_THEIRS GIT_FETCH_RETRIES=1 SHIMMED "$W" \
+	    --repo https://example.invalid/small.git --ref-dir refX.git --target-dir srcX --target-ref $REF --debug
 	WHO=fresh; healed "a run with a token for $REF" $REF
+	hasnt "  its trace does not show the token" TOKENVALUE
+	hasnt "  nor the header made from it" "${WANT_HDR##* }"
+	if [ $REF = old ]; then STORES=1 TRIES=1; else STORES=2 TRIES=4; fi
+	traced $STORES "git init --bare"
+	traced $TRIES "git checkout --force"
+	is "  a filter finds no token in its environment" "[|]" "$(sort -u "$T/seen" 2>/dev/null)"
 done
 unshim
+[ -e "$W/srcX/untracked" ] && bad "prep: the last repair ran" || ok "prep: the last repair ran"
 is  "  the new store is fetched with the token, and moved without" "$WANT_HDR|moved with nothing|moved with nothing" "$(paste -sd'|' "$T/sent")"
 is  "  which is not in its config" "" "$(git config --file "$W/refX.git/config" --get http.extraHeader || true)"
 
