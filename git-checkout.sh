@@ -60,6 +60,19 @@ set_git_cfg() {
 	add_refspec '+refs/pull/*/merge:refs/remotes/origin/pull/*/merge'
 }
 
+# The remote and the refspecs are named here as well as in the config: a bare
+# 'git fetch' follows branch.<current>.remote, and a refspec that an included
+# config file adds survives set_git_cfg. Either one leaves origin/X behind and
+# the checkout green on an older commit. Tags are a refspec too: git ignores
+# --prune-tags once a refspec is on the command line.
+fetch_origin() {
+	gitm "$@" fetch --prune --force --recurse-submodules=no origin \
+		'+refs/heads/*:refs/remotes/origin/*' \
+		'+refs/tags/*:refs/tags/*' \
+		'+refs/pull/*/head:refs/remotes/origin/pull/*/head' \
+		'+refs/pull/*/merge:refs/remotes/origin/pull/*/merge'
+}
+
 is_fs_root() {
 	case "$1" in
 		"" | / | // | ?:[/\\] | ?:[/\\][/\\] ) return 0 ;;
@@ -126,7 +139,7 @@ clone_ref_repo() {
 	cd "$REF_DIR"
 	git init --bare
 	set_git_cfg
-	gitm -c gc.auto=0 fetch --prune --prune-tags --tags --force
+	fetch_origin -c gc.auto=0
 	cd - > /dev/null
 }
 
@@ -150,7 +163,7 @@ update_target_repo() {
 	# Rewritten every run: the file goes with the .git that held it, and a
 	# store the caller moved is the caller's decision, not a mismatch.
 	echo "$REF_DIR"/objects > .git/objects/info/alternates
-	gitm fetch --prune --prune-tags --tags --force --recurse-submodules=no
+	fetch_origin
 	cd - > /dev/null
 }
 
