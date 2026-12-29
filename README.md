@@ -86,12 +86,14 @@ cannot use. The action repairs them on its own. It takes these steps in this
 order, only as far as it needs to, and each one at most once in a run:
 
 1. **The common repository is repaired in place.** Its objects are kept. If a
-   fetch into it still fails, it is replaced as in step 3.
+   fetch into it still fails, or a symlink is found in it, it is replaced as in
+   step 3. `objects` may be a symlink.
 2. **The checkout gets a new `.git`.** The files in the directory are not part
    of this step, but every tracked file is written again afterwards, so a build
    may take longer. Local branches, commits that were not pushed and settings in
    the old `.git` are lost. With `clean: false`, files that only an older commit
-   had can stay as untracked files. A sparse checkout becomes a full one.
+   had can stay as untracked files. A sparse checkout becomes a full one. A
+   linked worktree that was made from it with `git worktree add` stops working.
 3. **The common repository is replaced**, if it cannot give all objects of the
    wanted commit. A new one is cloned beside the old one, and the old one is
    deleted when the new one is complete. This is a full download, and the disk
@@ -119,35 +121,24 @@ repair step from the list above, and the normal work of `clean: true`.
   add up to about two minutes.
 - The branch or tag moves or disappears while a repair is running. The next run
   takes the new commit.
-- `path` belongs to another repository: it has another origin, or no origin and
-  commits or staged files of its own. It does not matter whether `.git` is a
-  directory or a link to another place. A bare repository, a linked worktree and
-  a submodule are refused too.
-- `common-path` belongs to another repository: it has another origin, or no
-  origin and branches of its own, or it is the `.git` of a checkout. A directory
-  with other files is refused too, but only if it has no folder `refs`. **With a
-  folder of that name it is taken for a common repository**: the action writes
-  git files into it, and deletes all of it if step 3 above replaces it.
-- In the git files of one of the two directories, `config`, `index`,
-  `packed-refs`, or something in `refs` or `logs` is a symlink. In the checkout
-  the same goes for `objects/info` and `objects/info/alternates`. `objects` may
-  be one.
-- The checkout has lost both `.git/config` and `.git/objects/info/alternates`,
-  for example in a power loss. Then nothing shows that it is not somebody's own
-  repository, and every run fails. Delete the checkout directory by hand.
-- The checkout needs a new `.git`, and a linked worktree (`git worktree add`)
-  still uses the old one.
+- The config of `path` or `common-path` names another origin.
+- `common-path` has files in it, and neither a folder `objects` nor a folder
+  `refs`.
 
-**You are responsible for the `path` you pass.** A directory with files and
-without a `.git` is taken for a checkout that lost it. With `clean: true` all
-files in it are deleted.
+**Both directories belong to the action.** The origin in the config is all it
+looks at. A repository without an origin, a linked worktree or a submodule given
+as `path`, or a directory with files and no `.git`, is taken for a damaged
+checkout: it gets a new `.git`, its files are overwritten, and with
+`clean: true` or in step 4 all of them are deleted. Do not pass a directory with
+work of your own.
 
 # What to know on your own runners
 
 - Only one run at a time may use a common repository or a checkout. The action
   deletes the git lock files it finds there, because it takes them for those of
   a job that died. While the common repository is replaced, git commands in its
-  other checkouts can fail.
+  other checkouts can fail. If the job is killed at that moment, they fail until
+  the next run has cloned it again.
 - Neither of the two directories may be inside the other.
 - The directory that holds the common repository must be writable, and the
   common repository itself must not be a mount point. For a volume, use a
