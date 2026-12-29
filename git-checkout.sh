@@ -150,7 +150,10 @@ update_ref_repo() {
 }
 
 clone_target_repo() {
-	[ -z "$(ls -A "$TARGET_DIR")" ] || refuse "$TARGET_DIR has files and no .git directory"
+	# A dir with files but no .git is a repair, not a fresh clone.
+	[ -z "$(ls -A "$TARGET_DIR")" ] || echo "SELF-HEAL: target git-dir $TARGET_DIR"
+	# A file or a link: the repository behind it is not this directory's own.
+	rm -f "$TARGET_DIR/.git"
 	update_target_repo
 }
 
@@ -202,13 +205,67 @@ EOF
 	cd - > /dev/null
 }
 
+# Only origin says what a name means: 'git checkout X' would take a local
+# branch left by an earlier run after X was deleted upstream. VALUE is the id
+# the name stands for, known also where the object behind it does not read; then
+# this returns 1. A wrong request ends the run.
+resolve_ref() {
+	VALUE=
+	# A name is a branch, then a tag, then an id.
+	if VALUE=`git show-ref --verify --hash "refs/remotes/origin/$TARGET_REF" 2>/dev/null`; then
+		RESOLVED=refs/remotes/origin/$TARGET_REF
+		return 0
+	fi
+	if VALUE=`git show-ref --verify --hash "refs/tags/$TARGET_REF" 2>/dev/null`; then
+		RESOLVED=refs/tags/$TARGET_REF
+		# A tag can name a blob or a tree, and that is a wrong request. A tag
+		# whose object cannot be read is damage.
+		TYPE=`git cat-file -t "$RESOLVED^{}" 2>/dev/null` || return 1
+		[ "$TYPE" = commit ] && return 0
+		echo "Error: target ref is not a commit: $TARGET_REF" && exit 1
+	fi
+	# rev-parse resolves a ref before an object id, so an id is only looked up
+	# for an all-hex name, and the name must begin the id it resolves to: a
+	# local branch 'cafe' left by an earlier run resolves to an id that does not.
+	case "$TARGET_REF" in
+		"" | *[!0-9a-fA-F]* ) ;;
+		* ) LOWER=`echo "$TARGET_REF" | tr A-F a-f`
+			# As a commit first: that is how git tells a short commit id
+			# from a blob's. As it stands next: the id of a tag object.
+			for SPEC in "$TARGET_REF^{commit}" "$TARGET_REF"; do
+				ID=`git rev-parse --verify --quiet "$SPEC"` || ID=
+				case "$ID" in "$LOWER"* )
+					VALUE=$ID
+					RESOLVED=`git rev-parse --verify --quiet "$ID^{commit}"` &&
+						[ "$RESOLVED" ] && return 0 ;;
+				esac
+			done
+			# No commit to read. If origin leads to this id it is damage;
+			# the walk lists the id, or names it as what stopped it.
+			[ "$VALUE" ] && git rev-list --remotes --tags 2>&1 | grep -q "$VALUE" && return 1 ;;
+	esac
+	echo "Error: target ref does not exist: $TARGET_REF" && exit 1
+}
+
+# Always --force: a plain checkout can return 0 with tracked files still
+# modified. -B from origin/X, not from the commit id: that sets
+# branch.X.remote/merge, which is what makes a bare 'git push' later work.
 checkout() {
 	cd "$TARGET_DIR"
-	if [ "$(git branch --remotes --list origin/$TARGET_REF)" ]; then
-		git checkout -B $TARGET_REF origin/$TARGET_REF
-	else
-		git checkout $TARGET_REF
-	fi
+	# git 2.43 answers a root tree it cannot read with an empty index, an
+	# empty work tree and exit 0; fixed upstream in February 2024.
+	git cat-file -p "$RESOLVED^{tree}" >/dev/null
+	case "$RESOLVED" in
+		refs/remotes/origin/* )
+			git checkout --force -B "${RESOLVED#refs/remotes/origin/}" "$RESOLVED" ;;
+		* )
+			git checkout --force "$RESOLVED" ;;
+	esac
+	# A ref left behind in the checkout ends in exit 0 on an older commit.
+	# Peeled: an annotated tag is an object of its own.
+	HAVE=`git rev-parse HEAD`
+	WANT=`git rev-parse "$VALUE^{commit}"`
+	[ "$HAVE" = "$WANT" ] || refuse "HEAD is $HAVE, expected $WANT"
 	cd - > /dev/null
 }
 
@@ -285,15 +342,22 @@ check_url "$REF_DIR"
 
 update_ref_repo
 
-if [ -z "$TARGET_DIR" ]; then
-	:
-elif [ -d "$TARGET_DIR/.git" ]; then
+[ "$TARGET_DIR" ] || exit 0
+
+# Before the checkout is touched: a typo in 'ref:' must not cost the caller
+# their build dir.
+if [ "$TARGET_REF" ]; then
+	cd "$REF_DIR"
+	resolve_ref || refuse "the object of $TARGET_REF cannot be read"
+	cd - > /dev/null
+fi
+
+if [ -d "$TARGET_DIR/.git" ] && [ ! -L "$TARGET_DIR/.git" ]; then
 	update_target_repo
-	[ "$CLEAN" ] && clean
 else
 	clone_target_repo
 fi
-
+[ "$CLEAN" ] && clean
 [ "$TARGET_REF" ] && checkout
 
 exit 0
