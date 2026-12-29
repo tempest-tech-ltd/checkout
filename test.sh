@@ -587,6 +587,29 @@ rc_is "a target inside the store is refused" 1
 RUN "$W" --repo "$T/origin.git" --ref-dir nest2/ref.git --target-dir nest2 --target-ref main
 rc_is "a store inside the target is refused" 1
 
+if [ "$HAVE_SYMLINK" ]; then
+	ln -s "$W/ref.git" "$W/alias"
+	BEFORE=$(snapshot "$W/ref.git")
+	RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir alias/inside --target-ref main --clean
+	[ "$RC" != 0 ] && ok "a target inside the store by way of a symlink is refused" || bad "a target inside the store by way of a symlink is refused"
+	untouched "  and the store is as it was" "$W/ref.git" "$BEFORE"
+	rm -rf "$W/alias" "$W/ref.git/inside"
+else
+	skip "a target inside the store by way of a symlink (no symlinks here)"
+fi
+
+# --- a checkout whose config names another work tree ---------------------
+mkdir -p "$W/elsewhere"; echo PRECIOUS > "$W/elsewhere/a"
+BEFORE=$(snapshot "$W/elsewhere")
+for CLEANARG in "" --clean; do
+	git -C "$W/src" config core.worktree "$(abspath "$W/elsewhere")"
+	echo LOCAL-EDIT > "$W/src/a"
+	RUN "$W" "${ARGS[@]}" $CLEANARG;      rc_is "a core.worktree that names another directory${CLEANARG:+, with $CLEANARG}" 0
+	untouched "  leaves that directory alone" "$W/elsewhere" "$BEFORE"
+	holds "$W/src" main && ok "  and checks out here" || bad "  and checks out here"
+	git -C "$W/src" config --unset-all core.worktree
+done
+
 # --- paths with spaces, twice -------------------------------------------
 SP="$T/ws two"; mkdir -p "$SP"
 SARGS=(--repo "$T/origin.git" --ref-dir "ref cache.git" --target-dir "src dir" --target-ref main)

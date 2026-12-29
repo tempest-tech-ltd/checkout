@@ -18,7 +18,9 @@ abs_path() {
 	if [ "$MSYSTEM" ]; then
 		cd "$1" && pwd -W
 	else
-		cd "$1" && pwd
+		# -P: check_disjoint compares strings, and a symlink gives one
+		# directory two of them.
+		cd "$1" && pwd -P
 	fi
 }
 
@@ -233,6 +235,8 @@ init_target_repo() {
 	# A stale config.lock would stop init and the config writes below.
 	clear_locks .git
 	git init
+	# clean and checkout would act on the directory it names, not on this one.
+	git config --unset-all core.worktree 2>/dev/null || true
 	set_git_cfg
 	# Rewritten every run: the file goes with the .git that held it, and a
 	# store the caller moved is the caller's decision, not a mismatch.
