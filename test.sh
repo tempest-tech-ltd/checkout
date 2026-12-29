@@ -655,6 +655,140 @@ for OUTER in other same; do
 	done
 done
 
+# --- whose directory is it: asked before the first write ----------------
+FOREIGN=https://example.invalid/theirs.git
+Y=$W/yard; mkdir -p "$Y"
+ours() { snapshot "$W/ref.git"; snapshot "$W/src"; }
+# turned_away <name> <args>...: the run fails, and neither the yard, where the
+# directories of others are, nor our own store and checkout have changed.
+turned_away() {
+	local name=$1 theirs mine; shift
+	advance "$name"
+	theirs=$(snapshot "$Y"); mine=$(ours)
+	RUN "$W" --repo "$T/origin.git" "$@"
+	[ "$RC" != 0 ] && [ "$theirs" = "$(snapshot "$Y")" ] && [ "$mine" = "$(ours)" ] \
+	    && ok "$name is refused, and nothing is written" || bad "$name is refused, and nothing is written (rc=$RC)"
+}
+AS_STORE=(--target-dir src --target-ref main --clean --ref-dir)
+AS_TARGET=(--ref-dir ref.git --target-ref main --clean --target-dir)
+updated() { [ "$RC" = 0 ] && holds "$2" main && ok "$1" || bad "$1 (rc=$RC, or not the files of main)"; }
+
+# By url, also where git cannot parse the config.
+git clone -q --bare "$T/origin.git" "$Y/bare"; git -C "$Y/bare" config remote.origin.url "$FOREIGN"
+git clone -q "$T/origin.git" "$Y/tree"; git -C "$Y/tree" config remote.origin.url "$FOREIGN"
+echo EDITED > "$Y/tree/a"
+turned_away "a store of another url" "${AS_STORE[@]}" yard/bare
+turned_away "a checkout of another url" "${AS_TARGET[@]}" yard/tree
+printf '[remote "origin"]\n\turl = %s\n[\n' "$FOREIGN" | tee "$Y/bare/config" > "$Y/tree/.git/config"
+turned_away "a store of another url with a torn config" "${AS_STORE[@]}" yard/bare
+turned_away "a checkout of another url with a torn config" "${AS_TARGET[@]}" yard/tree
+RUN "$W" --repo "$T/origin.git" --ref-dir refQ.git --target-dir yard/tree --target-ref main
+is  "  and no store is made for it" "" "$(ls -A "$W/refQ.git" 2>/dev/null)"
+rm -rf "$Y"/*
+
+# A config that names nobody, or us, is damage.
+RUN "$W" --repo "$T/origin.git" --ref-dir refQ.git --target-dir srcQ --target-ref main
+rc_is "prep: a pair of ours" 0
+for TEXT in "" "[" "[remote \"origin\"]\n\turl = $T/origin.git\n["; do
+	advance "torn-$(printf '%s' "$TEXT" | wc -c | tr -d ' ')"
+	printf "$TEXT" > "$W/refQ.git/config"; printf "$TEXT" > "$W/srcQ/.git/config"
+	RUN "$W" --repo "$T/origin.git" --ref-dir refQ.git --target-dir srcQ --target-ref main
+	updated "our own pair with $(printf '%s' "$TEXT" | wc -c | tr -d ' ') bytes of config is repaired" "$W/srcQ"
+done
+
+# Metadata that is a symlink: git writes through it.
+if [ "$HAVE_SYMLINK" ]; then
+	git clone -q "$T/origin.git" "$Y/donor"; git -C "$Y/donor" pack-refs --all
+	git -C "$Y/donor" tag mytag; git -C "$Y/donor" branch mine
+	cp -R "$W/refQ.git" "$Y/ref.git"; cp -R "$W/srcQ" "$Y/src"
+	for F in config index packed-refs refs logs refs/heads refs/remotes logs/refs; do
+		for DIR in ref.git src/.git; do
+			[ -e "$Y/$DIR/$F" ] && mv "$Y/$DIR/$F" "$Y/aside"
+			mkdir -p "$(dirname "$Y/$DIR/$F")"; ln -s "$Y/donor/.git/$F" "$Y/$DIR/$F"
+			case $DIR in
+				ref.git) turned_away "a store whose $F is a symlink" "${AS_STORE[@]}" yard/ref.git ;;
+				*) turned_away "a checkout whose $F is a symlink" "${AS_TARGET[@]}" yard/src ;;
+			esac
+			rm "$Y/$DIR/$F"; [ -e "$Y/aside" ] && mv "$Y/aside" "$Y/$DIR/$F"
+		done
+	done
+	mv "$W/refQ.git/objects" "$W/objectsQ"; ln -s "$W/objectsQ" "$W/refQ.git/objects"
+	advance objects-moved
+	RUN "$W" --repo "$T/origin.git" --ref-dir refQ.git --target-dir srcQ --target-ref main
+	updated "a store whose objects were moved to another disk works" "$W/srcQ"
+	[ -L "$W/refQ.git/objects" ] && ok "  and keeps them there" || bad "  and keeps them there"
+	rm -rf "$Y"/*
+else
+	skip "metadata that is a symlink (no symlinks here)"
+fi
+
+# What was never our store.
+mkdir -p "$Y/data/objects"; echo PRECIOUS > "$Y/data/objects/x"; echo PRECIOUS > "$Y/data/y"
+turned_away "a data directory with a folder called objects" "${AS_STORE[@]}" yard/data
+rm "$Y/data/y"
+turned_away "a directory with nothing but a folder called objects" "${AS_STORE[@]}" yard/data
+mkdir -p "$W/refS.git/objects"; echo 'ref: refs/heads/main' > "$W/refS.git/HEAD"
+RUN "$W" --repo "$T/origin.git" --ref-dir refS.git --target-dir srcS --target-ref main
+updated "a store that lost its refs and its config is repaired" "$W/srcS"
+git clone -q --bare "$T/origin.git" "$Y/bare"; git -C "$Y/bare" config --remove-section remote.origin
+git -C "$Y/bare" pack-refs --all
+turned_away "a store with packed branches and no url" "${AS_STORE[@]}" yard/bare
+git -C "$Y/bare" pack-refs --all; rm "$Y/bare/packed-refs"
+git -C "$Y/bare" update-ref refs/heads/own "$SHA_MAIN"
+turned_away "a store with loose branches and no url" "${AS_STORE[@]}" yard/bare
+git clone -q "$T/origin.git" "$Y/tree"
+turned_away "the git dir of a checkout as the store" "${AS_STORE[@]}" yard/tree/.git
+
+# What was never our checkout.
+turned_away "a bare repository as the checkout" "${AS_TARGET[@]}" yard/bare
+git -C "$Y/tree" worktree add -q -b linked "$Y/linked"; echo EDITED > "$Y/linked/a"
+turned_away "a linked worktree, even of our url" "${AS_TARGET[@]}" yard/linked
+mkdir -p "$Y/tree/.git/modules"
+git clone -q --separate-git-dir "$Y/tree/.git/modules/module" "$T/origin.git" "$Y/tree/module"
+git config --file "$Y/tree/.git/modules/module/config" core.worktree ../../../module
+echo 'gitdir: ../.git/modules/module' > "$Y/tree/module/.git"; echo EDITED > "$Y/tree/module/a"
+turned_away "a submodule" "${AS_TARGET[@]}" yard/tree/module
+git clone -q --separate-git-dir "$Y/apart" "$T/origin.git" "$Y/apart-src"; git -C "$Y/apart-src" config remote.origin.url "$FOREIGN"
+turned_away "a .git file that leads to another url" "${AS_TARGET[@]}" yard/apart-src
+if [ "$HAVE_SYMLINK" ]; then
+	rm "$Y/apart-src/.git"; ln -s "$Y/apart" "$Y/apart-src/.git"
+	turned_away "a .git symlink that leads to another url" "${AS_TARGET[@]}" yard/apart-src
+fi
+git init -q "$Y/own"; echo own > "$Y/own/work"; git -C "$Y/own" add work
+turned_away "a checkout with staged work and no origin" "${AS_TARGET[@]}" yard/own
+git -C "$Y/own" -c user.email=t@t -c user.name=t commit -qm own; git -C "$Y/own" remote add upstream "$FOREIGN"
+turned_away "a checkout with its own commit and no origin" "${AS_TARGET[@]}" yard/own
+
+git clone -q -s "$Y/tree" "$Y/borrower"; git -C "$Y/borrower" config --remove-section remote.origin
+turned_away "a checkout with branches of its own, on the objects of another" "${AS_TARGET[@]}" yard/borrower
+
+mkdir -p "$W/srcS2"; echo "gitdir: $W/nowhere" > "$W/srcS2/.git"
+RUN "$W" --repo "$T/origin.git" --ref-dir refS.git --target-dir srcS2 --target-ref main
+updated "a .git file that leads nowhere is repaired" "$W/srcS2"
+git -C "$W/srcS2" config --remove-section remote.origin
+echo "$W/../$(basename "$W")/refS.git/objects" > "$W/srcS2/.git/objects/info/alternates"
+RUN "$W" --repo "$T/origin.git" --ref-dir refS.git --target-dir srcS2 --target-ref main
+updated "a checkout without a url that borrows from our store is repaired" "$W/srcS2"
+rm -rf "$W/srcS2/.git"; echo x > "$W/srcS2/untracked"
+RUN "$W" --repo "$T/origin.git" --ref-dir refS.git --target-dir srcS2 --target-ref main --clean
+updated "files without a .git are repaired with --clean as well" "$W/srcS2"
+[ -e "$W/srcS2/untracked" ] && bad "  and cleaned" || ok "  and cleaned"
+
+# Our checkout, and somebody's linked worktree on it.
+git -C "$W/srcS2" worktree add -q -b linked "$Y/onours"; echo EDITED > "$Y/onours/a"
+BEFORE=$(snapshot "$Y")
+advance worktree
+RUN "$W" --repo "$T/origin.git" --ref-dir refS.git --target-dir srcS2 --target-ref main
+updated "a checkout with a linked worktree is updated" "$W/srcS2"
+echo broken > "$W/srcS2/.git/index"
+RUN "$W" --repo "$T/origin.git" --ref-dir refS.git --target-dir srcS2 --target-ref main
+never_wrong "  and with a broken index as well it is never wrong" "$W/srcS2" main
+untouched "  the worktree keeps its files" "$Y" "$BEFORE"
+is  "  and its branch" "$(git -C "$W/srcS2" rev-parse linked 2>&1)" "$(git -C "$Y/onours" rev-parse HEAD 2>&1)"
+rm -rf "$Y/onours"
+RUN "$W" --repo "$T/origin.git" --ref-dir refS.git --target-dir srcS2 --target-ref main
+updated "  once the worktree is gone the checkout is repaired" "$W/srcS2"
+
 # --- a refspec left behind by hand must not steer the fetch -------------
 # A negative refspec survives an --add and quietly stops the branch from being
 # updated: origin/main stays where it was, HEAD matches it, and the run reports

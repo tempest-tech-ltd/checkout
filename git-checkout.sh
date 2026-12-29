@@ -158,13 +158,72 @@ clear_locks() {
 	find "$1" -name '*.lock' -type f -delete 2>/dev/null || true
 }
 
-# Read from the file, not through git: the store may not open at all. Unset or
-# unreadable counts as ours; of several values the last one is judged.
-check_ref_identity() {
-	GURL=`git config --file "$REF_DIR/config" --get remote.origin.url 2>/dev/null` || GURL=
-	[ "$GURL" ] || return 0
-	same_repo "$GURL" "$URL" && return 0
-	echo "Error: $REF_DIR belongs to $GURL, not $URL" && exit 1
+refuse() {
+	echo "Error: $1" && exit 1
+}
+
+# From the file, not through git: the repository may not open at all, and a
+# config git cannot parse still says in its text whose it is.
+check_url() {
+	GURL=`git config --file "$1/config" --get remote.origin.url 2>/dev/null` ||
+		GURL=`awk '/^[ \t]*\[/ { on = /^[ \t]*\[remote "origin"\]/ }
+			on && /^[ \t]*url[ \t]*=/ { sub(/^[^=]*=[ \t]*/, ""); sub(/[ \t\r]*$/, ""); url = $0 }
+			END { print url }' "$1/config" 2>/dev/null` || GURL=
+	[ -z "$GURL" ] || same_repo "$GURL" "$URL" || refuse "$1 belongs to $GURL, not $URL"
+}
+
+# git writes through these. Not HEAD, which it replaces, nor objects, which an
+# admin may have moved to another disk.
+check_links() {
+	[ -z "`find "$1/config" "$1/index" "$1/packed-refs" "$1/refs" "$1/logs" -type l 2>/dev/null`" ] ||
+		refuse "a symlink in $1 leads into another repository"
+}
+
+# Does git dir $1 have a ref that begins with $2, loose or packed.
+has_refs() {
+	[ "`find "$1/$2" -type f 2>/dev/null | head -n 1`" ] || grep -q " $2" "$1/packed-refs" 2>/dev/null
+}
+
+# Both checks only read, and run before the first write to either directory: a
+# wrong path must cost its owner nothing. What passes may be rebuilt.
+check_store() {
+	if [ ! -d "$REF_DIR/refs" ] && [ "`find "$REF_DIR" -mindepth 1 -maxdepth 1`" ]; then
+		[ -d "$REF_DIR/objects" ] && { [ -e "$REF_DIR/HEAD" ] || [ -e "$REF_DIR/config" ]; } ||
+			refuse "not a repository store: $REF_DIR"
+	fi
+	check_url "$REF_DIR"
+	check_links "$REF_DIR"
+	[ "`git config --file "$REF_DIR/config" --bool --get core.bare 2>/dev/null`" = false ] &&
+		refuse "$REF_DIR is the git dir of a checkout"
+	[ -z "$GURL" ] && has_refs "$REF_DIR" refs/heads/ && refuse "$REF_DIR has branches of its own"
+	return 0
+}
+
+check_target() {
+	GDIR=$TARGET_DIR/.git
+	if [ -L "$GDIR" ] || [ -f "$GDIR" ]; then
+		# Only the link would go, unless the other end counts on it.
+		if [ -f "$GDIR" ]; then
+			GDIR=`sed -n 's/^gitdir: //p' "$GDIR"`
+			[ "$GDIR" ] || return 0
+			case "$GDIR" in /* | ?:* ) ;; * ) GDIR=$TARGET_DIR/$GDIR ;; esac
+		fi
+		check_url "$GDIR"
+		[ -f "$GDIR/gitdir" ] || git config --file "$GDIR/config" --get core.worktree >/dev/null 2>&1 &&
+			refuse "$TARGET_DIR is a work tree of $GDIR"
+	elif [ -d "$GDIR" ]; then
+		check_url "$GDIR"
+		check_links "$GDIR"
+		[ "$GURL" ] && return 0
+		# No url, but it borrows from our store: ours, with a damaged config.
+		BORROWS=`head -n 1 "$GDIR/objects/info/alternates" 2>/dev/null` || BORROWS=
+		[ "$BORROWS" ] && [ "`abs_path "${BORROWS%/objects}" 2>/dev/null`" = "$REF_DIR" ] && return 0
+		has_refs "$GDIR" refs/ || [ "`find "$GDIR/objects" -type f ! -path '*/info/*' 2>/dev/null | head -n 1`" ] &&
+			refuse "$GDIR has a history of its own and no origin"
+	elif [ -e "$TARGET_DIR/HEAD" ] && [ -d "$TARGET_DIR/objects" ] && [ -d "$TARGET_DIR/refs" ]; then
+		refuse "$TARGET_DIR is a bare repository"
+	fi
+	return 0
 }
 
 # 'init --bare' over a live store rewrites the files a full disk leaves torn
@@ -192,10 +251,7 @@ ref_repo() {
 	SAVED_PWD=$PWD
 	REINIT=
 	if [ -d "$REF_DIR/objects" ] || [ -d "$REF_DIR/refs" ]; then
-		check_ref_identity
 		[ "`git -C "$REF_DIR" rev-parse --is-bare-repository 2>/dev/null`" = true ] || REINIT=1
-	elif [ "`find "$REF_DIR" -mindepth 1 -maxdepth 1`" ]; then
-		echo "Error: not a repository store: $REF_DIR" && exit 1
 	fi
 	grant_token_env
 	cd "$REF_DIR"
@@ -214,19 +270,21 @@ ref_repo() {
 	cd "$SAVED_PWD"
 }
 
-# A checkout of another repository: its .git is not ours to recreate.
-check_target_identity() {
-	[ -f .git/config ] || return 0
-	GURL=`git config --file .git/config --get remote.origin.url 2>/dev/null` || GURL=
-	[ "$GURL" ] || return 0
-	same_repo "$GURL" "$URL" && return 0
-	echo "Error: $TARGET_DIR belongs to $GURL, not $URL" && exit 1
-}
-
 # The git dir is the .git of this directory and the work tree starts here: not
 # a repository further up the path, nor a work tree the config names.
 git_is_here() {
 	[ "`git rev-parse --git-dir --show-cdup`" = .git ]
+}
+
+# The one place that deletes a .git. The branches and commits of a linked
+# worktree live in it, and that directory is somebody's.
+drop_git_dir() {
+	for LINK in .git/worktrees/*/gitdir; do
+		[ -f "$LINK" ] && ( cd "${LINK%/gitdir}" && [ -e "`cat gitdir`" ] ) &&
+			refuse "$TARGET_DIR/.git needs a repair, but `cat "$LINK"` still uses it"
+	done
+	rm -rf .git
+	REBUILT=1
 }
 
 # Nothing in a target's .git is worth saving - HEAD, branches and index come
@@ -242,8 +300,7 @@ init_target_repo() {
 	else
 		# A dir with files but no .git is a repair, not a fresh clone.
 		[ "`find . -mindepth 1 -maxdepth 1`" ] && echo "SELF-HEAL: target git-dir $TARGET_DIR"
-		rm -rf .git
-		REBUILT=1
+		drop_git_dir
 	fi
 	git init
 	git_is_here || { echo "Error: git does not work on $TARGET_DIR/.git" && exit 1; }
@@ -393,7 +450,6 @@ target_repo() {
 	# A .git symlink resolves into another checkout, whose HEAD and index the
 	# commands below would move; -d follows it. Only the link goes.
 	[ -L .git ] && rm -f .git
-	check_target_identity
 	REBUILT=
 	init_target_repo
 	if ! target_steps; then
@@ -402,8 +458,7 @@ target_repo() {
 		# fetch, clean and checkout fail against a healthy store - on this
 		# run and on every next one.
 		[ "$REBUILT" ] && exit 1
-		rm -rf .git
-		REBUILT=1
+		drop_git_dir
 		init_target_repo
 		target_steps || exit 1
 	fi
@@ -477,6 +532,8 @@ if [ "$TARGET_DIR" ]; then
 	TARGET_DIR=$DIR_ABS
 	check_disjoint
 fi
+check_store
+[ "$TARGET_DIR" ] && check_target
 
 ref_repo
 
