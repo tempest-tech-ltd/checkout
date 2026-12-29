@@ -222,6 +222,7 @@ clone_ref_repo() {
 }
 
 update_ref_repo() {
+	SWAPPED=
 	[ -d "$REF_DIR/objects" ] || [ -d "$REF_DIR/refs" ] || [ -z "$(ls -A "$REF_DIR")" ] ||
 		refuse "not a repository store: $REF_DIR"
 	attempt clone_ref_repo "$REF_DIR"
@@ -231,8 +232,9 @@ update_ref_repo() {
 }
 
 # The new store is cloned beside the old one: an origin that is down, or that
-# lists its refs and then sends no pack, costs no store.
+# lists its refs and then sends no pack, costs no store. Once in a run.
 reclone_ref_repo() {
+	[ "$SWAPPED" ] && refuse "$REF_DIR is damaged again after a new clone"
 	SWAP=$(mktemp -d "$REF_DIR.XXXXXX")
 	# mktemp closes its directory to other users; the store must not be.
 	mkdir "$SWAP/new"
@@ -245,6 +247,7 @@ reclone_ref_repo() {
 	rm -rf "$REF_DIR"
 	mv "$SWAP/new" "$REF_DIR"
 	rmdir "$SWAP"
+	SWAPPED=1
 }
 
 # The git dir is the .git of this directory and the work tree starts here: not
@@ -364,7 +367,7 @@ resolve_ref() {
 	if [ "$TAG" ] && VALUE=`git show-ref --verify --hash "refs/tags/$TAG" 2>/dev/null`; then
 		RESOLVED=refs/tags/$TAG
 		# A tag can name a blob or a tree, and that is a wrong request. A tag
-		# whose object cannot be read is damage.
+		# whose object cannot be read is damage, and goes to the repair.
 		TYPE=`git cat-file -t "$RESOLVED^{}" 2>/dev/null` || return 1
 		[ "$TYPE" = commit ] && return 0
 		echo "Error: target ref is not a commit: $TARGET_REF" && exit 1
@@ -395,6 +398,29 @@ resolve_ref() {
 			[ "$VALUE" ] && git rev-list --remotes --tags 2>&1 | grep -q "$VALUE" && return 1 ;;
 	esac
 	echo "Error: target ref does not exist: $TARGET_REF" && exit 1
+}
+
+# The ref in a store that has changed since. A repair works for the commit this
+# run started with only.
+resolve_again() {
+	FIRST=$VALUE
+	cd "$REF_DIR"
+	resolve_ref || refuse "the object of $TARGET_REF cannot be read"
+	cd - > /dev/null
+	[ "$VALUE" = "$FIRST" ] || refuse "$TARGET_REF moved from $FIRST to $VALUE during this run"
+}
+
+# Can the store not hand out the wanted commit? A torn blob is an 'error:' line
+# at exit 0. Only after a failure: 18 seconds on a Chromium tree.
+store_damaged() {
+	[ "$TARGET_REF" ] || return 1
+	(
+		LC_ALL=C
+		export LC_ALL
+		cd "$REF_DIR" || exit 1
+		BAD=`git rev-list --objects --verify-objects --no-walk "$RESOLVED" 2>&1 >/dev/null` || exit 0
+		printf '%s\n' "$BAD" | grep -q '^error:'
+	)
 }
 
 # Always --force: a plain checkout can return 0 with tracked files still
@@ -429,12 +455,21 @@ target_steps() {
 	[ -z "$TARGET_REF" ] || checkout
 }
 
+# The repairs, the cheapest first, each done once in a run and followed by the
+# same steps.
 repair_target() {
 	# Nothing in a target's .git is worth saving - HEAD, branches and index come
 	# back from origin and the store; the work tree is not touched.
 	rm -rf "$TARGET_DIR/.git"
 	attempt target_steps
-	[ "$RESULT" = 0 ] || exit 1
+	[ "$RESULT" = 0 ] && return 0
+	if store_damaged; then
+		reclone_ref_repo
+		resolve_again
+		attempt target_steps
+		[ "$RESULT" = 0 ] && return 0
+	fi
+	exit 1
 }
 
 [ $# -eq 0 ] && usage
@@ -516,9 +551,14 @@ update_ref_repo
 # Before the checkout is touched: a typo in 'ref:' must not cost the caller
 # their build dir.
 if [ "$TARGET_REF" ]; then
+	READS=1
 	cd "$REF_DIR"
-	resolve_ref || refuse "the object of $TARGET_REF cannot be read"
+	resolve_ref || READS=
 	cd - > /dev/null
+	if [ -z "$READS" ]; then
+		reclone_ref_repo
+		resolve_again
+	fi
 fi
 
 attempt target_steps
