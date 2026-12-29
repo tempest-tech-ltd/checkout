@@ -422,6 +422,80 @@ has "  saying it does not exist" "target ref does not exist"
 hasnt "  and heals nothing" "$HEAL"
 is  "  the checkout is left as it was" five "$(cat "$W/srcTD/a")"
 
+# --- refs by type: what the action passes for the event ------------------
+# The shell block is cut out of action.yml and run the way the runner runs it.
+awk 'on { sub(/^        /, ""); print } /^ *run: [|]/ { on = 1 }' "$(dirname "$SCRIPT")/action.yml" > "$T/action.sh"
+git clone -q --bare "$T/origin.git" "$T/events.git"
+printf '[url "%s"]\n\tinsteadOf = https://github.com/owner/events.git\n' "$(abspath "$T/events.git")" > "$T/eventconfig"
+# EVENT <GITHUB_REF> <github.ref_name> [the ref input]
+EVENT() {
+	OUT=$(cd "$W" && INPUT_REPOSITORY='' INPUT_COMMON_PATH=refV.git INPUT_PATH=srcV INPUT_REF="${3:-}" INPUT_CLEAN=true \
+		DEFAULT_REF="$2" GITHUB_REF="$1" GITHUB_REPOSITORY=owner/events GITHUB_TOKEN='' \
+		ACTION_PATH="$(dirname "$SCRIPT")" GIT_CONFIG_GLOBAL="$T/eventconfig" \
+		bash --noprofile --norc -eo pipefail "$T/action.sh" 2>&1); RC=$?
+}
+NAMED() { RUN "$W" --repo "$T/events.git" --ref-dir refV2.git --target-dir srcV2 --target-ref "$1"; }
+# publish <content of 'a'> <ref>...: a commit of its own on the server
+publish() {
+	( cd "$T/seed" && git checkout -q --detach main && echo "$1" > a && git commit -qam "$1"
+	  shift; for R in "$@"; do git push -qf "$T/events.git" "HEAD:$R"; done; git checkout -q main )
+}
+unpublish() { git -C "$T/seed" push -q "$T/events.git" --delete "$@"; }
+publish main refs/heads/main
+publish tag-main refs/tags/main
+publish topic refs/heads/topic
+publish tag-topic refs/tags/topic
+publish pull refs/pull/42/merge
+publish pull-head refs/pull/42/head
+publish tag-pull refs/tags/pull/42/merge refs/tags/pull/42/head refs/tags/pull/next/merge
+
+EVENT refs/heads/main main;                   rc_is "a branch event" 0
+is  "  gives the branch, not the tag of its name" main "$(cat "$W/srcV/a")"
+is  "  under its short name" refs/heads/main "$(git -C "$W/srcV" symbolic-ref HEAD)"
+is  "  set up to push" "origin refs/heads/main" \
+    "$(git -C "$W/srcV" config branch.main.remote) $(git -C "$W/srcV" config branch.main.merge)"
+EVENT refs/pull/42/merge 42/merge;            rc_is "a pull request event" 0
+is  "  gives the merge commit, not the tag of its name" pull "$(cat "$W/srcV/a")"
+is  "  under its short name" refs/heads/pull/42/merge "$(git -C "$W/srcV" symbolic-ref HEAD)"
+EVENT refs/other/x main;                      rc_is "an event whose ref has no known type" 0
+is  "  gives the default ref" main "$(cat "$W/srcV/a")"
+EVENT refs/heads/topic topic main;            rc_is "a ref input" 0
+is  "  goes before the event, and a plain name is a branch first" main "$(cat "$W/srcV/a")"
+EVENT refs/tags/main main;                    rc_is "a tag event with a branch of the same name" 0
+is  "  gives the tag" tag-main "$(cat "$W/srcV/a")"
+
+EVENT refs/heads/topic topic;                 rc_is "prep: a branch event" 0
+unpublish refs/heads/topic
+BEFORE=$(state "$W/srcV")
+EVENT refs/heads/topic topic
+refused "a branch event after the branch is gone does not take the tag" "$W/srcV" "$BEFORE"
+
+NAMED refs/heads/main;                        rc_is "a full branch ref by name" 0
+is  "  gives the branch" main "$(cat "$W/srcV2/a")"
+is  "  under its short name" refs/heads/main "$(git -C "$W/srcV2" symbolic-ref HEAD)"
+NAMED refs/tags/main;                         rc_is "a full tag ref by name" 0
+is  "  gives the tag" tag-main "$(cat "$W/srcV2/a")"
+NAMED refs/pull/42/head;                      rc_is "a full pull ref by name" 0
+is  "  gives the pull request" pull-head "$(cat "$W/srcV2/a")"
+NAMED pull/42/merge;                          rc_is "a plain pull ref" 0
+is  "  gives the pull request too" pull "$(cat "$W/srcV2/a")"
+NAMED pull/next/merge;                        rc_is "a tag that only resembles a pull ref" 0
+is  "  is a plain name" tag-pull "$(cat "$W/srcV2/a")"
+BEFORE=$(state "$W/srcV2")
+for NAME in refs/heads/v1 "refs/heads/$SHA_MAIN" "refs/tags/$SHA_MAIN" refs/pull/7/merge refs/pull/42/other refs/remotes/origin/main refs/main; do
+	NAMED "$NAME"
+	refused "$NAME is that ref or nothing" "$W/srcV2" "$BEFORE"
+done
+
+unpublish refs/pull/42/merge refs/pull/42/head
+for NAME in pull/42/merge pull/42/head; do
+	NAMED "$NAME"
+	refused "$NAME without its pull ref does not take the tag" "$W/srcV2" "$BEFORE"
+done
+BEFORE=$(state "$W/srcV")
+EVENT refs/pull/42/merge 42/merge
+refused "nor does the event of that pull request" "$W/srcV" "$BEFORE"
+
 # --- a wrong repository is a caller mistake, never repaired -------------
 git -c init.defaultBranch=main init -q --bare "$T/other.git"
 ( cd "$T/seed" && git push -q "$T/other.git" main )

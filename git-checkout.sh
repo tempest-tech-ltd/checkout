@@ -260,15 +260,37 @@ EOF
 	return 0
 }
 
+# pull/N/head or pull/N/merge, N all digits.
+is_pull() {
+	case "$1" in pull/*/head | pull/*/merge ) ;; * ) return 1 ;; esac
+	PULL=${1#pull/}
+	case "${PULL%/*}" in "" | *[!0-9]* ) return 1 ;; esac
+	return 0
+}
+
 # Only origin says what a name means: 'git checkout X' would take a local
 # branch left by an earlier run after X was deleted upstream.
 resolve_ref() {
-	if git show-ref --verify --quiet "refs/remotes/origin/$TARGET_REF"; then
-		RESOLVED=refs/remotes/origin/$TARGET_REF
+	# A full ref is that ref or nothing: a branch deleted before a rerun must
+	# not become the tag of its name. A plain pull/N/merge is a pull request
+	# too. Any other plain name is a branch, then a tag, then an id.
+	BRANCH=$TARGET_REF
+	TAG=$TARGET_REF
+	if is_pull "${TARGET_REF#refs/}"; then
+		BRANCH=${TARGET_REF#refs/} TAG=
+	else
+		case "$TARGET_REF" in
+			refs/heads/* ) BRANCH=${TARGET_REF#refs/heads/} TAG= ;;
+			refs/tags/* ) BRANCH= TAG=${TARGET_REF#refs/tags/} ;;
+			refs/* ) BRANCH= TAG= ;;
+		esac
+	fi
+	if [ "$BRANCH" ] && git show-ref --verify --quiet "refs/remotes/origin/$BRANCH"; then
+		RESOLVED=refs/remotes/origin/$BRANCH
 		return 0
 	fi
-	if git show-ref --verify --quiet "refs/tags/$TARGET_REF"; then
-		RESOLVED=refs/tags/$TARGET_REF
+	if [ "$TAG" ] && git show-ref --verify --quiet "refs/tags/$TAG"; then
+		RESOLVED=refs/tags/$TAG
 		# A tag can name a blob or a tree, and that is a wrong request. A tag
 		# whose object cannot be read is damage, and goes to the repair.
 		TYPE=`git cat-file -t "$RESOLVED^{}" 2>/dev/null` || return 1
@@ -303,7 +325,7 @@ checkout() {
 	git cat-file -p "$RESOLVED^{tree}" >/dev/null 2>&1 || return 1
 	case "$RESOLVED" in
 		refs/remotes/origin/* )
-			git checkout --force -B "$TARGET_REF" "$RESOLVED" || return 1 ;;
+			git checkout --force -B "${RESOLVED#refs/remotes/origin/}" "$RESOLVED" || return 1 ;;
 		* )
 			git checkout --force "$RESOLVED" || return 1 ;;
 	esac
