@@ -116,12 +116,6 @@ grant_token_env() {
 	fi
 }
 
-drop_token_env() {
-	GIT_CONFIG_COUNT=0
-	export GIT_CONFIG_COUNT
-	unset GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
-}
-
 # So that later steps of the job can push, as actions/checkout does with
 # persist-credentials.
 grant_token_config() {
@@ -188,78 +182,19 @@ refuse() {
 	echo "Error: $1" && exit 1
 }
 
-# From the file, not through git: the repository may not open at all, and a
-# config git cannot parse still says in its text whose it is.
+# The directory of another repository is not ours to repair. Read from the file:
+# the repository may not open at all. No url counts as ours.
 check_url() {
-	GURL=`git config --file "$1/config" --get remote.origin.url 2>/dev/null` ||
-		GURL=`awk '/^[ \t]*\[/ { on = /^[ \t]*\[remote "origin"\]/ }
-			on && /^[ \t]*url[ \t]*=/ { sub(/^[^=]*=[ \t]*/, ""); sub(/[ \t\r]*$/, ""); url = $0 }
-			END { print url }' "$1/config" 2>/dev/null` || GURL=
+	GURL=`git config --file "$1/config" --get remote.origin.url 2>/dev/null` || return 0
 	[ -z "$GURL" ] || same_repo "$GURL" "$URL" || refuse "$1 belongs to $GURL, not $URL"
-}
-
-# git writes through these. Not HEAD, which it replaces, nor objects, which an
-# admin may have moved to another disk.
-check_links() {
-	[ -z "`find "$1/config" "$1/index" "$1/packed-refs" "$1/refs" "$1/logs" -type l 2>/dev/null`" ] ||
-		refuse "a symlink in $1 leads into another repository"
-}
-
-# Does git dir $1 have a ref that begins with $2, loose or packed.
-has_refs() {
-	[ "`find "$1/$2" -type f 2>/dev/null | head -n 1`" ] || grep -q " $2" "$1/packed-refs" 2>/dev/null
-}
-
-# Both checks only read, and run before the first write to either directory: a
-# wrong path must cost its owner nothing. What passes may be rebuilt.
-check_store() {
-	if [ ! -d "$REF_DIR/refs" ] && [ "`find "$REF_DIR" -mindepth 1 -maxdepth 1`" ]; then
-		[ -d "$REF_DIR/objects" ] && { [ -e "$REF_DIR/HEAD" ] || [ -e "$REF_DIR/config" ]; } ||
-			refuse "not a repository store: $REF_DIR"
-	fi
-	check_url "$REF_DIR"
-	check_links "$REF_DIR"
-	[ "`git config --file "$REF_DIR/config" --bool --get core.bare 2>/dev/null`" = false ] &&
-		refuse "$REF_DIR is the git dir of a checkout"
-	[ -z "$GURL" ] && has_refs "$REF_DIR" refs/heads/ && refuse "$REF_DIR has branches of its own"
-	return 0
-}
-
-check_target() {
-	GDIR=$TARGET_DIR/.git
-	if [ -L "$GDIR" ] || [ -f "$GDIR" ]; then
-		# Only the link would go, unless the other end counts on it.
-		if [ -f "$GDIR" ]; then
-			GDIR=`awk 'sub(/^gitdir: /, "") { sub(/\r$/, ""); print }' "$GDIR"`
-			[ "$GDIR" ] || return 0
-			case "$GDIR" in /* | ?:* ) ;; * ) GDIR=$TARGET_DIR/$GDIR ;; esac
-		fi
-		check_url "$GDIR"
-		[ -f "$GDIR/gitdir" ] || git config --file "$GDIR/config" --get core.worktree >/dev/null 2>&1 &&
-			refuse "$TARGET_DIR is a work tree of $GDIR"
-	elif [ -d "$GDIR" ]; then
-		check_url "$GDIR"
-		check_links "$GDIR"
-		# This one file below objects is ours to write.
-		[ -L "$GDIR/objects/info" ] || [ -L "$GDIR/objects/info/alternates" ] &&
-			refuse "a symlink in $GDIR leads into another repository"
-	elif [ -e "$TARGET_DIR/HEAD" ] && [ -d "$TARGET_DIR/objects" ] && [ -d "$TARGET_DIR/refs" ]; then
-		refuse "$TARGET_DIR is a bare repository"
-	else
-		return 0
-	fi
-	[ "$GURL" ] && return 0
-	# No url, but it borrows from our store: ours, with a damaged config.
-	BORROWS=`head -n 1 "$GDIR/objects/info/alternates" 2>/dev/null` || BORROWS=
-	[ "$BORROWS" ] && [ "`abs_path "${BORROWS%/objects}" 2>/dev/null`" = "$REF_DIR" ] && return 0
-	has_refs "$GDIR" refs/ || [ "`find "$GDIR/objects" -name info -prune -o -type f -print 2>/dev/null | head -n 1`" ] &&
-		refuse "$GDIR has a history of its own and no origin"
-	return 0
 }
 
 # 'init --bare' over a live store rewrites the files a full disk leaves torn
 # and touches no object, so it runs every time rather than after a diagnosis.
 ref_steps() {
+	# git would write through a symlink. objects may be one, to another disk.
+	LINKS=`find . -path ./objects -prune -o -type l -print` || return 1
+	[ -z "$LINKS" ] || return 1
 	clear_locks .
 	git init --bare || return 1
 	# With a HEAD git cannot read this is no repository to it, and the commands
@@ -272,52 +207,33 @@ ref_steps() {
 	return 0
 }
 
-# The new store is cloned beside the old one, which goes only when the new one
-# is complete and in its place: an origin that is down, or that lists its refs
-# and then sends no pack, costs no store. mktemp picks the name, so no
-# directory is deleted for being called something.
+# In a shell of its own: the token leaves the environment with it.
+fetch_store() (
+	cd "$1" && untraced grant_token_env && ref_steps
+)
+
+# The new store is cloned beside the old one: an origin that is down, or that
+# lists its refs and then sends no pack, costs no store.
 reclone_store() {
 	SWAP=`mktemp -d "$REF_DIR.XXXXXX"` || exit 1
 	# mktemp closes its directory to other users; the store must not be.
 	mkdir "$SWAP/new" || exit 1
-	if ! ( cd "$SWAP/new" && untraced grant_token_env && ref_steps ); then
+	if ! fetch_store "$SWAP/new"; then
 		rm -rf "$SWAP"
 		refuse "$URL not answering with a clone; keeping $REF_DIR"
 	fi
-	if ! mv "$REF_DIR" "$SWAP/old"; then
-		# Not 'old': a move to another disk that failed halfway left part there.
-		rm -rf "$SWAP/new"
-		rmdir "$SWAP"
-		refuse "$REF_DIR cannot be moved"
-	fi
-	if ! mv "$SWAP/new" "$REF_DIR"; then
-		[ ! -e "$REF_DIR" ] && mv "$SWAP/old" "$REF_DIR" && rm -rf "$SWAP"
-		[ -d "$SWAP/old" ] && echo "The old store is in $SWAP/old"
-		refuse "the new store cannot be moved to $REF_DIR"
-	fi
 	echo "SELF-HEAL: store reclone $REF_DIR"
-	rm -rf "$SWAP" || true
+	rm -rf "$REF_DIR" || exit 1
+	mv "$SWAP/new" "$REF_DIR" || exit 1
+	rmdir "$SWAP"
 	SWAPPED=1
 }
 
 ref_repo() {
-	SAVED_PWD=$PWD
-	REINIT=
 	SWAPPED=
-	if [ -d "$REF_DIR/objects" ] || [ -d "$REF_DIR/refs" ]; then
-		[ "`git -C "$REF_DIR" rev-parse --is-bare-repository 2>/dev/null`" = true ] || REINIT=1
-	fi
-	untraced grant_token_env
-	cd "$REF_DIR"
-	if ! ref_steps; then
-		drop_token_env
-		cd "$SAVED_PWD"
-		reclone_store
-	elif [ "$REINIT" ]; then
-		echo "SELF-HEAL: store reinit $REF_DIR"
-	fi
-	drop_token_env
-	cd "$SAVED_PWD"
+	[ -d "$REF_DIR/objects" ] || [ -d "$REF_DIR/refs" ] || [ -z "`find "$REF_DIR" -mindepth 1 -maxdepth 1`" ] ||
+		refuse "not a repository store: $REF_DIR"
+	fetch_store "$REF_DIR" || reclone_store
 }
 
 # The git dir is the .git of this directory and the work tree starts here: not
@@ -326,44 +242,27 @@ git_is_here() {
 	[ "`git rev-parse --git-dir --show-cdup`" = .git ]
 }
 
-# The one place that deletes a .git. The branches and commits of a linked
-# worktree live in it, and that directory is somebody's.
-drop_git_dir() {
-	for LINK in .git/worktrees/*/gitdir; do
-		[ -f "$LINK" ] && ( cd "${LINK%/gitdir}" && [ -e "`cat gitdir`" ] ) &&
-			refuse "$TARGET_DIR/.git needs a repair, but `cat "$LINK"` still uses it"
-	done
-	# The config goes last: the url in it is how the next run knows for ours
-	# what a killed one left.
-	[ ! -d .git ] || find .git -mindepth 1 -maxdepth 1 ! -name config -exec rm -rf {} +
-	rm -rf .git
-	REBUILT=1
-}
-
 # Nothing in a target's .git is worth saving - HEAD, branches and index come
 # back from origin and the store; the work tree is never touched.
 init_target_repo() {
 	# A stale config.lock would stop init and the config writes below.
 	clear_locks .git
-	# clean and checkout would act on the directory it names, not on this one.
-	git config --file .git/config --unset-all core.worktree 2>/dev/null || true
-	if [ -d .git ] && git_is_here 2>/dev/null &&
+	# git would write through a symlink.
+	if [ -d .git ] && [ -z "`find .git -type l`" ] && git_is_here 2>/dev/null &&
 		[ "`git config --get remote.origin.url 2>/dev/null`" ]; then
 		:
 	else
 		# A dir with files but no .git is a repair, not a fresh clone.
 		[ "`find . -mindepth 1 -maxdepth 1`" ] && echo "SELF-HEAL: target git-dir $TARGET_DIR"
-		drop_git_dir
+		rm -rf .git
+		REBUILT=1
 	fi
 	git init
 	git_is_here || { echo "Error: git does not work on $TARGET_DIR/.git" && exit 1; }
 	set_git_cfg
-	# Checked every run: the file goes with the .git that held it, and a store
-	# the caller moved is the caller's decision, not a mismatch. Not written
-	# when it is right: a power loss empties what was written last, and after a
-	# lost config this file is what shows that the checkout is ours.
-	echo "$REF_DIR"/objects | cmp -s - .git/objects/info/alternates ||
-		echo "$REF_DIR"/objects > .git/objects/info/alternates
+	# Rewritten every run: the file goes with the .git that held it, and a
+	# store the caller moved is the caller's decision, not a mismatch.
+	echo "$REF_DIR"/objects > .git/objects/info/alternates
 	git config --unset-all http.extraHeader 2>/dev/null || true
 	untraced grant_token_config
 }
@@ -459,12 +358,8 @@ resolve_ref() {
 						[ "$RESOLVED" ] && return 0 ;;
 				esac
 			done
-			# No commit to read. It is damage if the object is there and does
-			# not read, or if origin leads to this id: the walk lists the id,
-			# or names it as what stopped it, unless another damaged commit
-			# stops it earlier.
-			[ "$VALUE" ] && git cat-file -e "$VALUE" 2>/dev/null &&
-				! git cat-file -p "$VALUE" >/dev/null 2>&1 && return 1
+			# No commit to read. If origin leads to this id it is damage;
+			# the walk lists the id, or names it as what stopped it.
 			[ "$VALUE" ] && git rev-list --remotes --tags 2>&1 | grep -q "$VALUE" && return 1 ;;
 	esac
 	echo "Error: target ref does not exist: $TARGET_REF" && exit 1
@@ -540,7 +435,7 @@ repair_target() {
 	# reclone they can point at nothing, and fetch, clean and checkout fail
 	# against a healthy store - on this run and on every next one.
 	if [ -z "$REBUILT" ]; then
-		drop_git_dir
+		rm -rf .git
 		init_target_repo
 		target_steps && return 0
 	fi
@@ -552,9 +447,7 @@ repair_target() {
 	# What is left sits in the work tree, unless the last attempt got no data.
 	[ "$LOCAL" ] || exit 1
 	echo "SELF-HEAL: target reclone $TARGET_DIR"
-	# .git first: files without one are what the next run repairs if this one
-	# is killed here. The directory stays, it can be a mount point.
-	drop_git_dir
+	# The directory stays, it can be a mount point.
 	find "$TARGET_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
 	# Left are directories without write permission. Not chmod -R: a file can
 	# be a hard link to somebody's.
@@ -567,9 +460,6 @@ repair_target() {
 target_repo() {
 	SAVED_PWD=$PWD
 	cd "$TARGET_DIR"
-	# A .git symlink resolves into another checkout, whose HEAD and index the
-	# commands below would move; -d follows it. Only the link goes.
-	[ -L .git ] && rm -f .git
 	REBUILT=
 	EXPECTED=
 	init_target_repo
@@ -646,8 +536,9 @@ if [ "$TARGET_DIR" ]; then
 	TARGET_DIR=$DIR_ABS
 	check_disjoint
 fi
-check_store
-[ "$TARGET_DIR" ] && check_target
+# Before the first write to either.
+check_url "$REF_DIR"
+[ "$TARGET_DIR" ] && check_url "$TARGET_DIR/.git"
 
 ref_repo
 

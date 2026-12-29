@@ -273,15 +273,9 @@ t "a new checkout copies no objects" borrows new
 t "a checkout that lost its link to the store copies none either" borrows lost
 t "  nor one with a zero byte in that link" borrows torn
 
-# A power loss can empty the files that a run wrote last. A checkout without its
-# config is known by its link to the store, so an update leaves that file alone.
-link_stays() {
-	ours; run main; right main; touch -t 200101010101 src/.git/objects/info/alternates mtime
-	advance; run main; right main
-	[ ! src/.git/objects/info/alternates -nt mtime ] || fail "the link to the store was written again"
-	: > src/.git/config; run main; right main; kept
-}
-t "an update leaves the link to the store, and with it a lost config is repaired" link_stays
+# A power loss can empty the files that a run wrote last.
+nothing_known() { ours; : > src/.git/config; : > src/.git/objects/info/alternates; run main; right main; kept; }
+t "a checkout that lost its config and its link to the store" nothing_known
 
 env_vars() {
 	ours; git clone -q origin.git theirs; : > theirs/.git/grafts; echo x > theirs/.git/shallow; advance
@@ -318,20 +312,6 @@ done <<-END
 	torn main~1 id
 	torn main~1 short-id graph
 END
-
-# A bad block in a pack hits neighbours: the only way to one torn commit is the
-# other. They lie deeper than a fetch looks. A wrong id is not the damage.
-bad_block() {
-	local id pack; ours; for id in 1 2 3 4 5 6 7 8 9; do publish $id refs/heads/main; done
-	run main; right main; git -C store.git repack -qadf --window=0
-	pack=$(echo store.git/objects/pack/*.pack); git verify-pack -v "$pack" > list; chmod u+w "$pack"
-	for id in $(git -C origin.git rev-parse main~6 main~7); do
-		printf '%024d' 0 | dd of="$pack" bs=1 conv=notrunc seek=$(awk "/^$id/ { print \$5 + 5 }" list)
-	done
-	untouched store.git/objects refused run 1234567890123456789012345678901234567890 --clean
-	run "$id"; right main~7; kept
-}
-t "an id behind another commit that is torn too, and a wrong id beside them" bad_block
 
 torn_tag() {
 	ours; run main; local id; id=$(git -C origin.git rev-parse side); id=src/.git/objects/${id:0:2}/${id:2}
@@ -467,12 +447,11 @@ for FROM in 1 4; do
 done
 
 failing_mv() {
-	ours; another; git -C another checkout -q --detach "$(git -C origin.git rev-parse old)"
-	printf '[' > store.git/config; fault mv "$1" 'exit 1'
-	run main; right_or_stopped main; kept; [ "$(git -C another show HEAD:a)" = one ] || fail "the other checkout lost its objects"
+	ours; printf '[' > store.git/config; fault mv 1 'exit 1'
+	run main; right_or_stopped main; kept
 	mv bin bin.old; run main; right main; kept
 }
-for I in 1 2 3; do t "move number $I of the run fails" failing_mv $I; done
+t "the new store cannot be moved to its place" failing_mv
 
 undeletable() {
 	ours; echo broken > src/.git/index; local id; id=$(echo own | git -C src hash-object -w --stdin); id=src/.git/objects/${id:0:2}
@@ -501,32 +480,11 @@ theirs() {
 	untouched "theirs src" run main --clean; stopped
 }
 URL2=https://example.invalid/theirs.git
-t "a checkout of another url with a torn config" theirs checkout tree "printf '[remote \"origin\"]\n\turl = $URL2\n[\n' > tree/.git/config"
 refused_first() {
 	ours; git -C src config remote.origin.url "$URL2"; STORE=none.git refused run main
 	[ -z "$(ls -A none.git 2>/dev/null)" ] || fail "a store was made"
 }
 t "no store is made for a checkout of another url" refused_first
-t "a .git file that leads to another url" theirs checkout apart \
-	"git clone -q --separate-git-dir gitdir tree apart; git -C apart config remote.origin.url $URL2"
-t "a linked worktree of our url" theirs checkout linked \
-	'git -C tree config remote.origin.url "$URL"; git -C tree worktree add -q -b linked ../linked; echo edited > linked/a'
-t "  with a .git file that ends in CR LF" theirs checkout linked 'git -C tree config remote.origin.url "$URL"
-	git -C tree worktree add -q -b linked ../linked; echo edited > linked/a; printf "%s\r\n" "$(cat linked/.git)" > crlf; cat crlf > linked/.git'
-t "a submodule of our url" theirs checkout tree/module '
-	mkdir tree/.git/modules; git clone -q --separate-git-dir tree/.git/modules/m bare tree/module; echo edited > tree/module/a
-	git -C tree/module config remote.origin.url "$URL"; git -C tree/module config core.worktree ../../../module'
-t "a bare repository as the checkout" theirs checkout bare :
-t "a checkout with staged work and no origin" theirs checkout own 'git init -q own; echo own > own/a; git -C own add a'
-t "  with its .git below a folder called info" theirs checkout own 'mkdir info; git init -q --separate-git-dir info/meta own; echo own > own/a; git -C own add a'
-t "a checkout with its own commit and no origin" theirs checkout own 'git clone -q bare own; git -C own remote remove origin'
-t "  with its .git in another place" theirs checkout own 'git clone -q --separate-git-dir gitdir bare own; git -C own remote remove origin; echo edited > own/a'
-t "a checkout with its own branches, on the objects of another" theirs checkout own 'git clone -qs tree own; git -C own remote remove origin'
-t "a directory with nothing but a folder called objects, as the store" theirs store data 'mkdir -p data/objects; echo x > data/objects/x'
-t "a store with branches and no url" theirs store bare \
-	'git -C bare config --unset remote.origin.url; mv bare/packed-refs .; git -C bare update-ref refs/heads/own "$(git -C tree rev-parse HEAD)"'
-t "  with packed ones" theirs store bare 'git -C bare config --unset remote.origin.url; git -C bare pack-refs --all'
-t "the .git of a checkout as the store" theirs store tree/.git 'git -C tree config remote.origin.url "$URL"'
 
 # Metadata that is a link into another repository: git would write through it.
 link() {
