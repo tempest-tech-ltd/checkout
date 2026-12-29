@@ -245,6 +245,10 @@ resolve_ref() {
 		RESOLVED=refs/remotes/origin/$BRANCH
 		return 0
 	fi
+	# git reads 'tags/v1' as v1 when no tag has that whole name.
+	case "$TARGET_REF" in tags/* )
+		git show-ref --verify --quiet "refs/tags/$TAG" || TAG=${TARGET_REF#tags/} ;;
+	esac
 	if [ "$TAG" ] && VALUE=`git show-ref --verify --hash "refs/tags/$TAG" 2>/dev/null`; then
 		RESOLVED=refs/tags/$TAG
 		# A tag can name a blob or a tree, and that is a wrong request. A tag
@@ -253,6 +257,11 @@ resolve_ref() {
 		[ "$TYPE" = commit ] && return 0
 		echo "Error: target ref is not a commit: $TARGET_REF" && exit 1
 	fi
+	# git reads 'origin/main' as the commit of that branch, with no branch here.
+	case "$TARGET_REF" in origin/* )
+		VALUE=`git show-ref --verify --hash "refs/remotes/$TARGET_REF" 2>/dev/null` &&
+			RESOLVED=$VALUE && return 0 ;;
+	esac
 	# rev-parse resolves a ref before an object id, so an id is only looked up
 	# for an all-hex name, and the name must begin the id it resolves to: a
 	# local branch 'cafe' left by an earlier run resolves to an id that does not.
