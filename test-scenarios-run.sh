@@ -22,6 +22,15 @@ red_case() {
 	[ -f "$R/$1/case.log" ] && tail -n 15 "$R/$1/case.log" | sed 's/^/    /'
 }
 known() { grep -q "^$1 " "$HERE/test-scenarios-known.txt"; }
+# Git for Windows has the creation time of a file in place of ctime, so it does
+# not see an edit that keeps size and time. There, and only there, these two
+# cases may fail, with that edit still in the file.
+unseen_edit() {
+	[ "${MSYSTEM:-}" ] || return 1
+	case $1 in stat-local | stat-global) ;; *) return 1 ;; esac
+	[ "$(tail -n 1 "$R/$1/case.log")" = 'FAIL: tracked path differs: a' ] &&
+		printf 'BAD\n' | cmp -s - "$R/$1/target/a"
+}
 
 WANT_RC=0
 [ -f "$R/results.tsv" ] || : > "$R/results.tsv"
@@ -31,6 +40,7 @@ while IFS=$'\t' read -r NAME RESULT; do
 			known "$NAME" && red_case "$NAME" "passes, and the list says it fails" ;;
 		FAIL)
 			WANT_RC=1
+			unseen_edit "$NAME" && echo "Expected on Windows: $NAME fails" && continue
 			known "$NAME" || red_case "$NAME" "fails, and is not in the list"
 			# A case of the list may fail only for the reason the list gives. The
 			# last line of its log is the check that stopped it.
