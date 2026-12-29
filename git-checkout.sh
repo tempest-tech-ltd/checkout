@@ -172,6 +172,9 @@ check_ref_identity() {
 ref_steps() {
 	clear_locks .
 	git init --bare || return 1
+	# With a HEAD git cannot read this is no repository to it, and the commands
+	# below would work on the next one up the path.
+	git rev-parse --resolve-git-dir . >/dev/null || return 1
 	set_git_cfg || return 1
 	# A token an older version of this script left in the store.
 	git config --unset-all http.extraHeader 2>/dev/null || true
@@ -220,10 +223,20 @@ check_target_identity() {
 	echo "Error: $TARGET_DIR belongs to $GURL, not $URL" && exit 1
 }
 
+# The git dir is the .git of this directory and the work tree starts here: not
+# a repository further up the path, nor a work tree the config names.
+git_is_here() {
+	[ "`git rev-parse --git-dir --show-cdup`" = .git ]
+}
+
 # Nothing in a target's .git is worth saving - HEAD, branches and index come
 # back from origin and the store; the work tree is never touched.
 init_target_repo() {
-	if [ -d .git ] && git rev-parse --resolve-git-dir .git >/dev/null 2>&1 &&
+	# A stale config.lock would stop init and the config writes below.
+	clear_locks .git
+	# clean and checkout would act on the directory it names, not on this one.
+	git config --file .git/config --unset-all core.worktree 2>/dev/null || true
+	if [ -d .git ] && git_is_here 2>/dev/null &&
 		[ "`git config --get remote.origin.url 2>/dev/null`" ]; then
 		:
 	else
@@ -232,11 +245,8 @@ init_target_repo() {
 		rm -rf .git
 		REBUILT=1
 	fi
-	# A stale config.lock would stop init and the config writes below.
-	clear_locks .git
 	git init
-	# clean and checkout would act on the directory it names, not on this one.
-	git config --unset-all core.worktree 2>/dev/null || true
+	git_is_here || { echo "Error: git does not work on $TARGET_DIR/.git" && exit 1; }
 	set_git_cfg
 	# Rewritten every run: the file goes with the .git that held it, and a
 	# store the caller moved is the caller's decision, not a mismatch.

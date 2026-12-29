@@ -60,8 +60,8 @@ refused() {
 # Every file and link under $1, .git included, for a directory that is not ours
 # to touch. $2 is a path inside it to leave out.
 snapshot() {
-	( cd "$1" && find . -path "./${2:-/}" -prune -o -type f -exec cksum {} + | sort -k3
-	  find . -path "./${2:-/}" -prune -o -type l -print | sort | while read -r L; do echo "$L -> $(readlink "$L")"; done )
+	( cd "$1" && find . -path "./${2:-no-such-path}" -prune -o -type f -exec cksum {} + | sort -k3
+	  find . -path "./${2:-no-such-path}" -prune -o -type l -print | sort | while read -r L; do echo "$L -> $(readlink "$L")"; done )
 }
 untouched() { [ "$3" = "$(snapshot "$2" "${4:-}")" ] && ok "$1" || bad "$1"; }
 
@@ -610,12 +610,50 @@ for CLEANARG in "" --clean; do
 	git -C "$W/src" config --unset-all core.worktree
 done
 
+# The same by way of a config of its own for this work tree.
+git -C "$W/src" config extensions.worktreeConfig true
+git -C "$W/src" config --worktree core.worktree "$(abspath "$W/elsewhere")"
+echo LOCAL-EDIT > "$W/src/a"
+RUN "$W" "${ARGS[@]}" --clean;                rc_is "a core.worktree in config.worktree" 0
+untouched "  leaves that directory alone" "$W/elsewhere" "$BEFORE"
+holds "$W/src" main && ok "  and checks out here" || bad "  and checks out here"
+rm -f "$W/src/.git/config.worktree"; git -C "$W/src" config --unset extensions.worktreeConfig
+
 # --- paths with spaces, twice -------------------------------------------
 SP="$T/ws two"; mkdir -p "$SP"
 SARGS=(--repo "$T/origin.git" --ref-dir "ref cache.git" --target-dir "src dir" --target-ref main)
 RUN "$SP" "${SARGS[@]}";                      rc_is "a path with a space, first run" 0
 RUN "$SP" "${SARGS[@]}";                      rc_is "a path with a space, second run" 0
 is  "  checks out the ref" five "$(cat "$SP/src dir/a")"
+
+# --- a repository around ours -------------------------------------------
+# Where git cannot read a HEAD it takes the directory for no repository, and
+# goes up to the next one.
+for OUTER in other same; do
+	git clone -q "$T/origin.git" "$W/$OUTER"
+	[ "$OUTER" = other ] && git -C "$W/other" config remote.origin.url https://example.invalid/outer.git
+	git -C "$W/$OUTER" tag mytag; echo EDITED > "$W/$OUTER/a"
+	OARGS=(--repo "$T/origin.git" --ref-dir "$OUTER/in/ref.git")
+	BEFORE=$(snapshot "$W/$OUTER" in)
+	RUN "$W" "${OARGS[@]}" --target-dir "$OUTER/in/src" --target-ref main
+	rc_is "prep: a store and a checkout inside a repository of the $OUTER url" 0
+	untouched "  leave it alone" "$W/$OUTER" "$BEFORE" in
+	: > "$W/$OUTER/in/ref.git/HEAD"
+	advance "outer-$OUTER"
+	RUN "$W" "${OARGS[@]}";               rc_is "the store with an empty HEAD" 0
+	untouched "  leaves the one above alone" "$W/$OUTER" "$BEFORE" in
+	is  "  and is updated itself" "$(git -C "$T/origin.git" rev-parse main)" \
+	    "$(git --git-dir="$W/$OUTER/in/ref.git" rev-parse refs/remotes/origin/main 2>&1)"
+	BEFORE=$(snapshot "$W/$OUTER" in)
+	for CLEANARG in "" --clean; do
+		: > "$W/$OUTER/in/src/.git/HEAD"
+		advance "outer-$OUTER$CLEANARG"
+		RUN "$W" "${OARGS[@]}" --target-dir "$OUTER/in/src" --target-ref main $CLEANARG
+		rc_is "the checkout with an empty HEAD${CLEANARG:+, with $CLEANARG}" 0
+		untouched "  leaves the one above alone" "$W/$OUTER" "$BEFORE" in
+		holds "$W/$OUTER/in/src" main && ok "  and is updated itself" || bad "  and is updated itself"
+	done
+done
 
 # --- a refspec left behind by hand must not steer the fetch -------------
 # A negative refspec survives an --add and quietly stops the branch from being
