@@ -163,7 +163,11 @@ update_target_repo() {
 	# Rewritten every run: the file goes with the .git that held it, and a
 	# store the caller moved is the caller's decision, not a mismatch.
 	echo "$REF_DIR"/objects > .git/objects/info/alternates
-	fetch_origin
+	# From the store, which has just been fetched: no second connection, and
+	# the same commits as there.
+	git fetch --prune --force --recurse-submodules=no "$REF_DIR" \
+		'+refs/remotes/origin/*:refs/remotes/origin/*' \
+		'+refs/tags/*:refs/tags/*'
 	cd - > /dev/null
 }
 
