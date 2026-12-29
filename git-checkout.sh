@@ -64,13 +64,16 @@ set_git_cfg() {
 # 'git fetch' follows branch.<current>.remote, and a refspec that an included
 # config file adds survives set_git_cfg. Either one leaves origin/X behind and
 # the checkout green on an older commit. Tags are a refspec too: git ignores
-# --prune-tags once a refspec is on the command line.
+# --prune-tags once a refspec is on the command line. The last one marks a
+# branch named like a pull ref: both land on origin/pull/N/merge, and only the
+# mark tells them apart (see resolve_ref).
 fetch_origin() {
 	gitm "$@" fetch --prune --force --recurse-submodules=no origin \
 		'+refs/heads/*:refs/remotes/origin/*' \
 		'+refs/tags/*:refs/tags/*' \
 		'+refs/pull/*/head:refs/remotes/origin/pull/*/head' \
-		'+refs/pull/*/merge:refs/remotes/origin/pull/*/merge'
+		'+refs/pull/*/merge:refs/remotes/origin/pull/*/merge' \
+		'+refs/heads/pull/*:refs/checkout/heads/pull/*'
 }
 
 is_fs_root() {
@@ -205,19 +208,45 @@ EOF
 	cd - > /dev/null
 }
 
+# pull/N/head or pull/N/merge, N all digits.
+is_pull() {
+	case "$1" in pull/*/head | pull/*/merge ) ;; * ) return 1 ;; esac
+	PULL=${1#pull/}
+	case "${PULL%/*}" in "" | *[!0-9]* ) return 1 ;; esac
+	return 0
+}
+
 # Only origin says what a name means: 'git checkout X' would take a local
 # branch left by an earlier run after X was deleted upstream. VALUE is the id
 # the name stands for, known also where the object behind it does not read; then
 # this returns 1. A wrong request ends the run.
 resolve_ref() {
 	VALUE=
-	# A name is a branch, then a tag, then an id.
-	if VALUE=`git show-ref --verify --hash "refs/remotes/origin/$TARGET_REF" 2>/dev/null`; then
-		RESOLVED=refs/remotes/origin/$TARGET_REF
+	# A full ref is that ref or nothing: a branch deleted before a rerun must
+	# not become the tag of its name. A plain pull/N/merge is a pull request
+	# too. Any other plain name is a branch, then a tag, then an id.
+	BRANCH=$TARGET_REF
+	TAG=$TARGET_REF
+	if is_pull "${TARGET_REF#refs/}"; then
+		BRANCH=${TARGET_REF#refs/} TAG=
+		git show-ref --verify --quiet "refs/checkout/heads/$BRANCH" &&
+			echo "Error: $BRANCH is a branch on the remote, not a pull request" && exit 1
+	else
+		case "$TARGET_REF" in
+			refs/heads/pull/* )
+				BRANCH=${TARGET_REF#refs/heads/} TAG=
+				git show-ref --verify --quiet "refs/checkout/heads/$BRANCH" || BRANCH= ;;
+			refs/heads/* ) BRANCH=${TARGET_REF#refs/heads/} TAG= ;;
+			refs/tags/* ) BRANCH= TAG=${TARGET_REF#refs/tags/} ;;
+			refs/* ) BRANCH= TAG= ;;
+		esac
+	fi
+	if [ "$BRANCH" ] && VALUE=`git show-ref --verify --hash "refs/remotes/origin/$BRANCH" 2>/dev/null`; then
+		RESOLVED=refs/remotes/origin/$BRANCH
 		return 0
 	fi
-	if VALUE=`git show-ref --verify --hash "refs/tags/$TARGET_REF" 2>/dev/null`; then
-		RESOLVED=refs/tags/$TARGET_REF
+	if [ "$TAG" ] && VALUE=`git show-ref --verify --hash "refs/tags/$TAG" 2>/dev/null`; then
+		RESOLVED=refs/tags/$TAG
 		# A tag can name a blob or a tree, and that is a wrong request. A tag
 		# whose object cannot be read is damage.
 		TYPE=`git cat-file -t "$RESOLVED^{}" 2>/dev/null` || return 1
