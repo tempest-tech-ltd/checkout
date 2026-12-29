@@ -51,6 +51,8 @@ there fails the step, even if a local copy of it is left from an earlier run.
   if there is no such tag it is a commit id, full or short.
 - `origin/x` is the commit of the branch `x`, and `tags/x` is the tag `x`, if no
   branch or tag has that whole name. After `origin/x` no branch is checked out.
+  `origin/pull/N/merge` is what the remote has under `pull/N/merge`, a pull
+  request or a branch.
 - `main~1` and similar names do not work. Give the commit id.
 
 The default is the full name of the ref the workflow runs on, also when
@@ -140,10 +142,10 @@ and `clean: true` can have done its normal work:
 
 **Both directories belong to the action.** The origin in the config is all it
 looks at. A repository without an origin, a linked worktree or a submodule given
-as `path`, or a directory with files and no `.git`, is taken for a damaged
-checkout: it gets a new `.git`, its files are overwritten, and with
-`clean: true` or in step 4 all of them are deleted. Do not pass a directory with
-work of your own.
+as `path`, or a directory with files and no `.git`, is taken for the action's
+own checkout: its `.git` is changed or replaced, its files are overwritten, and
+with `clean: true` or in step 4 all of them are deleted. Do not pass a directory
+with work of your own.
 
 # What to know on your own runners
 
