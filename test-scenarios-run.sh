@@ -36,16 +36,14 @@ while IFS=$'\t' read -r NAME RESULT; do
 			# last line of its log is the check that stopped it.
 			WHY=
 			case $NAME in
-				linked-worktree) WHY='linked checkout still resolves' ;;
+				linked-worktree) WHY="linked checkout still resolves (expected '$(cat "$R/A")', got '')" ;;
 				foreign-broken-config) WHY='checkout returned zero' ;;
 				held-skip)
 					WHY='tracked path differs: sub/b'
 					[ ! -e "$R/$NAME/target/sub/b" ] || red_case "$NAME" "leaves a file with other content, not a missing one" ;;
 			esac
-			case $(tail -n 1 "$R/$NAME/case.log") in
-				"FAIL: $WHY"*) ;;
-				*) red_case "$NAME" "fails for another reason than '$WHY'" ;;
-			esac ;;
+			[ -z "$WHY" ] || [ "$(tail -n 1 "$R/$NAME/case.log")" = "FAIL: $WHY" ] ||
+				red_case "$NAME" "fails for another reason than '$WHY'" ;;
 		SKIP)
 			# What the suite cannot set up without symlinks, or where directory
 			# permissions do not stop a delete.

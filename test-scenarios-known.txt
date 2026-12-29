@@ -2,5 +2,5 @@
 # name, a space, the reason. test-scenarios-run.sh turns red when any other
 # case fails, and when one of these passes or fails in another way.
 held-skip Not supported: a tracked file marked with 'git update-index --skip-worktree', without a sparse checkout. The run ends with exit 0, and the file can be missing.
-linked-worktree The case wants a refusal. The checkout needs a new .git, and a linked worktree made from it with 'git worktree add' stops working.
-foreign-broken-config The case wants a refusal. The checkout belongs to another repository, and its config is torn, so git finds no url in it. Such a checkout is taken for a damaged one of ours.
+linked-worktree The case wants a linked worktree, made with 'git worktree add', to work after the repair or after an error. The checkout gets a new .git, and the linked worktree stops working.
+foreign-broken-config The case wants a refusal. The config of the common repository is torn, and its text names another url. Git finds no url in it, so it is taken for a damaged one of ours and replaced.
