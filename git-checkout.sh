@@ -45,7 +45,13 @@ add_refspec() {
 	fi
 }
 
+# 'git config', not 'git remote add': add fails on a remote section that has
+# no url. --replace-all on the fetch list: a negative refspec someone left
+# behind ('^refs/heads/main') survives --add and holds the checkout at an
+# older commit with exit 0.
 set_git_cfg() {
+	git config --replace-all remote.origin.url "$URL"
+	git config --replace-all remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
 	if [ "$URL" = "https://${URL#https://}" ] && [ "$GITHUB_TOKEN" ]; then
 		CREDS=$(echo -n "x-access-token:$GITHUB_TOKEN" | base64 | tr -d '\n')
 		git config http.extraHeader "Authorization: basic $CREDS"
@@ -114,44 +120,38 @@ check_url() {
 	[ -z "$GURL" ] || same_repo "$GURL" "$URL" || refuse "$1 belongs to $GURL, not $URL"
 }
 
+# 'init --bare' over a live store rewrites the files a full disk leaves torn
+# and touches no object, so it runs every time rather than after a diagnosis.
 clone_ref_repo() {
 	cd "$REF_DIR"
 	git init --bare
-	git remote add origin "$URL"
-	set_git_cfg
-	gitm fetch --prune --prune-tags --tags --force
-	cd - > /dev/null
-}
-
-update_ref_repo() {
-	cd "$REF_DIR"
 	set_git_cfg
 	gitm -c gc.auto=0 fetch --prune --prune-tags --tags --force
 	cd - > /dev/null
 }
 
+update_ref_repo() {
+	[ -d "$REF_DIR/objects" ] || [ -d "$REF_DIR/refs" ] || [ -z "$(ls -A "$REF_DIR")" ] ||
+		refuse "not a repository store: $REF_DIR"
+	clone_ref_repo
+}
+
 clone_target_repo() {
-	cd "$TARGET_DIR"
-	git init
-	git remote add origin "$URL"
-	set_git_cfg
-	echo "$REF_DIR"/objects > .git/objects/info/alternates
-	gitm fetch --prune --prune-tags --tags --force
-	cd - > /dev/null
+	[ -z "$(ls -A "$TARGET_DIR")" ] || refuse "$TARGET_DIR has files and no .git directory"
+	update_target_repo
 }
 
 update_target_repo() {
-	SAVPWD=$PWD
 	cd "$TARGET_DIR"
+	# git would write through a symlink.
+	[ ! -d .git ] || [ -z "$(find .git -type l)" ] || refuse "a symlink in $TARGET_DIR/.git"
+	git init
 	set_git_cfg
-	if [ -s .git/objects/info/alternates ]; then
-		GREF_DIR=$(dirname `cat .git/objects/info/alternates`)
-		if [ "$REF_DIR" != "$GREF_DIR" ]; then
-			echo Error: ref-dir mismatch $REF_DIR vs $GREF_DIR && exit 1
-		fi
-	fi
+	# Rewritten every run: the file goes with the .git that held it, and a
+	# store the caller moved is the caller's decision, not a mismatch.
+	echo "$REF_DIR"/objects > .git/objects/info/alternates
 	gitm fetch --prune --prune-tags --tags --force --recurse-submodules=no
-	cd "$SAVPWD"
+	cd - > /dev/null
 }
 
 clean() {
@@ -266,16 +266,11 @@ fi
 check_url "$REF_DIR"
 [ "$TARGET_DIR" ] && check_url "$TARGET_DIR/.git"
 
-# Both directories exist now; a new one is empty.
-if [ "$(ls -A "$REF_DIR")" ]; then
-	update_ref_repo
-else
-	clone_ref_repo
-fi
+update_ref_repo
 
 if [ -z "$TARGET_DIR" ]; then
 	:
-elif [ "$(ls -A "$TARGET_DIR")" ]; then
+elif [ -d "$TARGET_DIR/.git" ]; then
 	update_target_repo
 	[ "$CLEAN" ] && clean
 else
