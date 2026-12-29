@@ -240,6 +240,9 @@ check_target() {
 	elif [ -d "$GDIR" ]; then
 		check_url "$GDIR"
 		check_links "$GDIR"
+		# This one file below objects is ours to write.
+		[ -L "$GDIR/objects/info" ] || [ -L "$GDIR/objects/info/alternates" ] &&
+			refuse "a symlink in $GDIR leads into another repository"
 	elif [ -e "$TARGET_DIR/HEAD" ] && [ -d "$TARGET_DIR/objects" ] && [ -d "$TARGET_DIR/refs" ]; then
 		refuse "$TARGET_DIR is a bare repository"
 	else

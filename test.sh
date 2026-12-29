@@ -536,7 +536,8 @@ if [ "$HAVE_SYMLINK" ]; then
 	t "a store whose objects were moved to another disk" moved_objects
 	t "a .git symlink that leads to another url" theirs checkout tree2 "git -C tree config remote.origin.url $URL2; mkdir tree2; ln -s ../tree/.git tree2/.git"
 	for LINK in store.git/config store.git/refs store.git/refs/remotes \
-		src/.git/config src/.git/index src/.git/logs src/.git/refs src/.git/refs/heads; do
+		src/.git/config src/.git/index src/.git/logs src/.git/refs src/.git/refs/heads \
+		src/.git/objects/info src/.git/objects/info/alternates; do
 		t "$LINK is a symlink into another repository" link $LINK
 	done
 fi

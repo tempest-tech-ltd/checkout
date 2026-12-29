@@ -129,8 +129,9 @@ repair step from the list above, and the normal work of `clean: true`.
   folder of that name it is taken for a common repository**: the action writes
   git files into it, and deletes all of it if step 3 above replaces it.
 - In the git files of one of the two directories, `config`, `index`,
-  `packed-refs`, or something in `refs` or `logs` is a symlink. `objects` may be
-  one.
+  `packed-refs`, or something in `refs` or `logs` is a symlink. In the checkout
+  the same goes for `objects/info` and `objects/info/alternates`. `objects` may
+  be one.
 - The checkout has lost both `.git/config` and `.git/objects/info/alternates`,
   for example in a power loss. Then nothing shows that it is not somebody's own
   repository, and every run fails. Delete the checkout directory by hand.
