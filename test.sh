@@ -48,6 +48,15 @@ never_wrong() {
 	[ "$RC" != 0 ] || holds "$2" "$3" && ok "$1 (rc=$RC)" || bad "$1 (rc=0 and the files are not those of $3)"
 }
 
+# All of a checkout a refusal must not touch: HEAD, branches, every file.
+state() {
+	( cd "$1" && cat .git/HEAD && git for-each-ref refs/heads &&
+	  find . -path ./.git -prune -o -type f -exec cksum {} + | sort )
+}
+refused() {
+	[ "$RC" != 0 ] && [ "$3" = "$(state "$2")" ] && ok "$1 (rc=$RC)" || bad "$1 (rc=$RC, or the checkout changed)"
+}
+
 RUN() { local wd=$1; shift; OUT=$(cd "$wd" && "$SH" "$SCRIPT" "$@" 2>&1); RC=$?; }
 
 # --- an origin with a couple of commits, and a work area ------------------
@@ -353,6 +362,49 @@ SHA_MAIN=$(git -C "$T/seed" rev-parse main)
 RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcT --target-ref "$SHA_MAIN"
 rc_is "a commit id" 0
 is  "  lands on that commit" "$SHA_MAIN" "$(git -C "$W/srcT" rev-parse HEAD)"
+
+TAG_ID=$(git -C "$T/seed" rev-parse v1)
+UPPER=$(echo "$SHA_MAIN" | tr a-f A-F)
+for ID in "$(echo "$SHA_MAIN" | cut -c1-12)" "$UPPER" "$(echo "$UPPER" | cut -c1-12)" "$TAG_ID" "$(echo "$TAG_ID" | cut -c1-12)"; do
+	rm -rf "$W/srcT"
+	RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcT --target-ref "$ID"
+	rc_is "the id $ID" 0
+	is  "  lands on that commit" "$SHA_MAIN" "$(git -C "$W/srcT" rev-parse HEAD)"
+done
+
+# --- names that lead to no commit ----------------------------------------
+( cd "$T/seed" && git tag blobtag main:a && git tag treetag 'main^{tree}' && git tag -a -m annotated blobtag2 main:a &&
+  git push -q "$T/origin.git" refs/tags/blobtag refs/tags/treetag refs/tags/blobtag2 )
+echo KEEPME > "$W/srcT/untracked-probe"; git -C "$W/srcT" branch local-work
+BEFORE=$(state "$W/srcT")
+for NAME in blobtag treetag blobtag2; do
+	RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcT --target-ref "$NAME" --clean
+	refused "a tag on something that is no commit ($NAME) is refused, and nothing is touched" "$W/srcT" "$BEFORE"
+done
+
+# The store has the tag and the checkout holds a torn copy: damage, not a
+# wrong request.
+OBJ=$W/srcT/.git/objects/$(echo "$TAG_ID" | sed 's|^..|&/|')
+mkdir -p "$(dirname "$OBJ")"; echo torn > "$OBJ"
+git -C "$W/srcT" cat-file -t "$TAG_ID" >/dev/null 2>&1 && bad "prep: the tag does not read" || ok "prep: the tag does not read"
+RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcT --target-ref v1
+rc_is "a tag whose object is torn in the checkout" 0
+holds "$W/srcT" v1 && ok "  is repaired" || bad "  is repaired"
+
+# An all-hex name reads as a short id, and a local branch of that name
+# answers for it.
+( cd "$T/seed" && git checkout -qb cafe && echo c > a && git commit -qam c &&
+  git push -q "$T/origin.git" cafe && git checkout -q main )
+rm -rf "$W/srcH"
+RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcH --target-ref cafe
+rc_is "a branch with an all-hex name" 0
+is  "  is that branch" c "$(cat "$W/srcH/a")"
+RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcH --target-ref main
+rc_is "prep: and back to main" 0
+git -C "$T/seed" push -q "$T/origin.git" --delete cafe
+BEFORE=$(state "$W/srcH")
+RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcH --target-ref cafe
+refused "the same branch deleted from the remote is refused" "$W/srcH" "$BEFORE"
 
 # --- a tag deleted upstream ----------------------------------------------
 ( cd "$T/seed" && git tag doomed && git push -q "$T/origin.git" refs/tags/doomed )
