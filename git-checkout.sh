@@ -26,9 +26,12 @@ abs_path() {
 
 # A replacement object or a hook puts other files under the right commit id,
 # and relaxed stat settings hide an edited file. The last two are git's own
-# defaults, so a healthy index stays valid.
+# defaults, so a healthy index stays valid. By its path and not as 'command git':
+# in bash 3.2 a command that fails behind 'command' ends the script under
+# 'set -e', also in front of '|| true'.
+GIT_PATH=`command -v git`
 git() {
-	command git --no-replace-objects -c core.hooksPath=/dev/null \
+	"$GIT_PATH" --no-replace-objects -c core.hooksPath=/dev/null \
 		-c core.trustctime=true -c core.checkStat=default "$@"
 }
 
