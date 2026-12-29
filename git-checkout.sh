@@ -205,8 +205,15 @@ check_url() {
 # 'init --bare' over a live store rewrites the files a full disk leaves torn
 # and touches no object, so it runs every time rather than after a diagnosis.
 clone_ref_repo() {
-	cd "$REF_DIR"
+	cd "$1"
+	# git would write through a symlink. objects may be one, to another disk.
+	LINKS=$(find . -path ./objects -prune -o -type l -print)
+	[ -z "$LINKS" ] || refuse "a symlink in $1"
+	clear_locks .
 	git init --bare
+	# With a HEAD git cannot read this is no repository to it, and the commands
+	# below would work on the next one up the path.
+	git rev-parse --resolve-git-dir . >/dev/null
 	set_git_cfg
 	# A token an older version of this script left in the store.
 	git config --unset-all http.extraHeader 2>/dev/null || true
@@ -217,7 +224,27 @@ clone_ref_repo() {
 update_ref_repo() {
 	[ -d "$REF_DIR/objects" ] || [ -d "$REF_DIR/refs" ] || [ -z "$(ls -A "$REF_DIR")" ] ||
 		refuse "not a repository store: $REF_DIR"
-	clone_ref_repo
+	attempt clone_ref_repo "$REF_DIR"
+	if [ "$RESULT" != 0 ]; then
+		reclone_ref_repo
+	fi
+}
+
+# The new store is cloned beside the old one: an origin that is down, or that
+# lists its refs and then sends no pack, costs no store.
+reclone_ref_repo() {
+	SWAP=$(mktemp -d "$REF_DIR.XXXXXX")
+	# mktemp closes its directory to other users; the store must not be.
+	mkdir "$SWAP/new"
+	attempt clone_ref_repo "$SWAP/new"
+	if [ "$RESULT" != 0 ]; then
+		rm -rf "$SWAP"
+		refuse "$URL not answering with a clone; keeping $REF_DIR"
+	fi
+	echo "SELF-HEAL: store reclone $REF_DIR"
+	rm -rf "$REF_DIR"
+	mv "$SWAP/new" "$REF_DIR"
+	rmdir "$SWAP"
 }
 
 # The git dir is the .git of this directory and the work tree starts here: not
