@@ -269,10 +269,12 @@ update_target_repo() {
 	if [ -d .git ]; then
 		# git would write through a symlink.
 		[ -z "$(find .git -type l)" ] || refuse "a symlink in $TARGET_DIR/.git"
-		git_is_here || refuse "$TARGET_DIR/.git is not the repository of this directory"
 		clear_locks .git
 	fi
 	git init
+	# After init: a config in the template directory of the machine can name
+	# another work tree too.
+	git_is_here || refuse "$TARGET_DIR/.git is not the repository of this directory"
 	set_git_cfg
 	# Rewritten every run: the file goes with the .git that held it, and a
 	# store the caller moved is the caller's decision, not a mismatch.
