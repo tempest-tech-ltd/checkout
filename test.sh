@@ -97,7 +97,7 @@ mkdir "$T/made" && cd "$T/made" || exit 1
   git -C src fetch -q --tags origin '+refs/heads/*:refs/remotes/origin/*'
   git -C src checkout -q -B old origin/old; git -C src branch mine; echo KEEP > src/untracked
 )
-[ $? = 0 ] || { echo "FAIL - the repositories to test with"; exit 1; }
+[ $? = 0 ] || { echo "FAIL - the repositories to test with, in $T"; exit 1; }
 
 ours() {
 	cp -R "$T/made/." .; ours_is "$URL"
@@ -157,6 +157,7 @@ exec git remote-ext \"\$1\" \"git %s $W/origin.git\""
 if ln -s . "$T/link" 2>/dev/null && [ -L "$T/link" ]; then HAVE_SYMLINK=1; else HAVE_SYMLINK=; fi
 mkdir "$T/locked"; : > "$T/locked/file"; chmod a-w "$T/locked"
 if rm "$T/locked/file" 2>/dev/null; then HAVE_PERM=; else HAVE_PERM=1; fi
+chmod u+w "$T/locked"
 
 # --- what a ref means -----------------------------------------------------
 ids() {
@@ -560,6 +561,6 @@ FAILED=$(grep -c '^FAIL' "$T/results")
 echo
 [ "$HAVE_SYMLINK" ] || echo "no real symlinks here: their cases did not run"
 [ "$HAVE_PERM" ] || echo "a directory without write permission does not stop a delete here: those cases did not run"
-echo "The files of every case are in $T"
+[ "$FAILED" = 0 ] && cd / && rm -rf "${T:?}" || echo "The files of every case are in $T"
 echo "$((N - FAILED)) passed, $FAILED failed (cases)"
 [ "$FAILED" = 0 ]
