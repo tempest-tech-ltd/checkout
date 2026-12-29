@@ -453,8 +453,12 @@ resolve_ref() {
 						[ "$RESOLVED" ] && return 0 ;;
 				esac
 			done
-			# No commit to read. If origin leads to this id it is damage;
-			# the walk lists the id, or names it as what stopped it.
+			# No commit to read. It is damage if the object is there and does
+			# not read, or if origin leads to this id: the walk lists the id,
+			# or names it as what stopped it, unless another damaged commit
+			# stops it earlier.
+			[ "$VALUE" ] && git cat-file -e "$VALUE" 2>/dev/null &&
+				! git cat-file -p "$VALUE" >/dev/null 2>&1 && return 1
 			[ "$VALUE" ] && git rev-list --remotes --tags 2>&1 | grep -q "$VALUE" && return 1 ;;
 	esac
 	echo "Error: target ref does not exist: $TARGET_REF" && exit 1

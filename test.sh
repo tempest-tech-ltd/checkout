@@ -302,9 +302,24 @@ done <<-END
 	torn main main graph
 	torn side side
 	torn side^{commit} side
+	missing main~1 id
 	torn main~1 id
 	torn main~1 short-id graph
 END
+
+# A bad block in a pack hits neighbours: the only way to one torn commit is the
+# other. They lie deeper than a fetch looks. A wrong id is not the damage.
+bad_block() {
+	local id pack; ours; for id in 1 2 3 4 5 6 7 8 9; do publish $id refs/heads/main; done
+	run main; right main; git -C store.git repack -qadf --window=0
+	pack=$(echo store.git/objects/pack/*.pack); git verify-pack -v "$pack" > list; chmod u+w "$pack"
+	for id in $(git -C origin.git rev-parse main~6 main~7); do
+		printf '%024d' 0 | dd of="$pack" bs=1 conv=notrunc seek=$(awk "/^$id/ { print \$5 + 5 }" list)
+	done
+	untouched store.git/objects refused run 1234567890123456789012345678901234567890 --clean
+	run "$id"; right main~7; kept
+}
+t "an id behind another commit that is torn too, and a wrong id beside them" bad_block
 
 torn_tag() {
 	ours; run main; local id; id=$(git -C origin.git rev-parse side); id=src/.git/objects/${id:0:2}/${id:2}
