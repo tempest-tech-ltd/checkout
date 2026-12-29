@@ -286,6 +286,80 @@ is  "  the checkout is left as it was" five "$(cat "$W/src/a")"
 mv "$T/origin-away.git" "$T/origin.git"
 RUN "$W" "${ARGS[@]}";                        rc_is "  and the next run works again" 0
 
+# --- a store is replaced only by a complete one --------------------------
+# shim <command>: what stdin holds runs first in every call of that command.
+mkdir "$T/shim"
+shim() { { echo "#!/bin/bash"; cat; echo "exec '$(command -v "$1")' \"\$@\""; } > "$T/shim/$1"; chmod +x "$T/shim/$1"; }
+unshim() { rm -f "$T/shim"/*; }
+# RUN with the shims in PATH. $T/pid is the script's own process, for a shim
+# that plays a cancelled job.
+SHIMMED() {
+	local wd=$1; shift
+	OUT=$(cd "$wd" && PATH=$T/shim:$PATH sh -c 'echo $$ > "$0"; exec "$@"' "$T/pid" "$SH" "$SCRIPT" "$@" 2>&1); RC=$?
+}
+beside() { find "$W" -mindepth 1 -maxdepth 1 -name 'refW.git?*' | wc -l | tr -d ' '; }
+whole() { [ "$RC" = 0 ] && holds "$W/srcW" main && git -C "$W/refW.git" fsck >/dev/null 2>&1 && ok "$1" || bad "$1 (rc=$RC, or files or store are not whole)"; }
+WARGS=(--repo "$T/origin.git" --ref-dir refW.git --target-dir srcW --target-ref main)
+RUN "$W" "${WARGS[@]}";                       whole "prep: a store to replace"
+tear() { printf '[' > "$W/refW.git/config"; BEFORE=$(snapshot "$W/refW.git"); }
+
+for DIR in new old; do mkdir "$W/refW.git.$DIR"; echo PRECIOUS > "$W/refW.git.$DIR/x"; done
+tear
+RUN "$W" --repo "$T/origin.git" --ref-dir refW.git/ --target-dir srcW --target-ref main
+whole "a torn store given with a trailing slash is replaced"
+is  "  its neighbours keep their files" "PRECIOUS PRECIOUS" "$(echo $(cat "$W/refW.git.new/x" "$W/refW.git.old/x"))"
+rm -rf "$W/refW.git.new" "$W/refW.git.old"
+is  "  nothing else is left beside it" 0 "$(beside)"
+mkdir "$T/plain"
+is  "  it is as open to others as any directory" "$(ls -ld "$T/plain" | cut -c1-10)" "$(ls -ld "$W/refW.git" | cut -c1-10)"
+
+# kept <name>: the run failed, and the store has every file it had.
+kept() {
+	[ "$RC" != 0 ] && [ "$BEFORE" = "$(snapshot "$W/refW.git")" ] && ok "$1 costs no store" || bad "$1 costs no store (rc=$RC, or the store changed)"
+	is "  and leaves nothing beside it" 0 "$(beside)"
+}
+tear
+BLOB=$(git -C "$T/origin.git" rev-parse main:sub/b | sed 's|^..|&/|')
+mv "$T/origin.git/objects/$BLOB" "$T/blob"
+RUN "$W" "${WARGS[@]}";                       kept "an origin that lists its refs and sends no pack"
+mv "$T/blob" "$T/origin.git/objects/$BLOB"
+tear
+mv "$T/origin.git" "$T/origin-away.git"
+RUN "$W" "${WARGS[@]}";                       kept "an origin that is down"
+mv "$T/origin-away.git" "$T/origin.git"
+tear
+shim mv <<-'EOF'
+	case "$1" in */refW.git) exit 1 ;; esac
+EOF
+SHIMMED "$W" "${WARGS[@]}";                   kept "a store that cannot be moved"
+tear
+shim mv <<-'EOF'
+	case "$1" in */new) exit 1 ;; esac
+EOF
+SHIMMED "$W" "${WARGS[@]}";                   kept "a new store that cannot be moved into place"
+RUN "$W" "${WARGS[@]}";                       whole "  the next run replaces it"
+
+tear; unshim
+shim git <<-EOF
+	case "\$PWD \$*" in */refW.git*" fetch "* ) [ -f objects/keepme ] || { kill -9 \$(cat "$T/pid") \$PPID; exit 1; } ;; esac
+EOF
+touch "$W/refW.git/objects/keepme"; BEFORE=$(snapshot "$W/refW.git")
+SHIMMED "$W" "${WARGS[@]}"
+[ "$RC" != 0 ] && [ "$BEFORE" = "$(snapshot "$W/refW.git")" ] && ok "a job killed while it clones the new store still has the old one" || bad "a job killed while it clones the new store still has the old one (rc=$RC)"
+RUN "$W" "${WARGS[@]}";                       whole "  the next run replaces it"
+[ "$(beside)" -le 1 ] && ok "  at most one directory stays" || bad "  at most one directory stays"
+rm -rf "$W"/refW.git?*
+
+tear; unshim
+shim mv <<-EOF
+	case "\$1" in */new) kill -9 \$(cat "$T/pid"); exit 1 ;; esac
+EOF
+SHIMMED "$W" "${WARGS[@]}"
+[ "$RC" != 0 ] && ok "a job killed between the two moves" || bad "a job killed between the two moves"
+RUN "$W" "${WARGS[@]}";                       whole "  has a store again on the next run"
+[ "$(beside)" -le 1 ] && ok "  at most one directory stays" || bad "  at most one directory stays"
+rm -rf "$W"/refW.git?*; unshim
+
 # --- a target the store can no longer answer for -------------------------
 # What a store that was recloned leaves behind: the target still names the
 # commit it was left on, the store no longer has it, and fetch, clean and

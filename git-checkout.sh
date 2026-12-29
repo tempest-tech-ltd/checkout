@@ -241,10 +241,31 @@ ref_steps() {
 	return 0
 }
 
-# Asked before a store is deleted: during an outage the whole fleet would
-# otherwise delete its stores and fail to clone them back.
-probe_remote() {
-	git ls-remote --exit-code "$URL" HEAD >/dev/null 2>&1
+# The new store is cloned beside the old one, which goes only when the new one
+# is complete and in its place: an origin that is down, or that lists its refs
+# and then sends no pack, costs no store. mktemp picks the name, so no
+# directory is deleted for being called something.
+reclone_store() {
+	SWAP=`mktemp -d "$REF_DIR.XXXXXX"` || exit 1
+	# mktemp closes its directory to other users; the store must not be.
+	mkdir "$SWAP/new" || exit 1
+	if ! ( cd "$SWAP/new" && grant_token_env && ref_steps ); then
+		rm -rf "$SWAP"
+		refuse "$URL not answering with a clone; keeping $REF_DIR"
+	fi
+	if ! mv "$REF_DIR" "$SWAP/old"; then
+		# Not 'old': a move to another disk that failed halfway left part there.
+		rm -rf "$SWAP/new"
+		rmdir "$SWAP"
+		refuse "$REF_DIR cannot be moved"
+	fi
+	if ! mv "$SWAP/new" "$REF_DIR"; then
+		[ ! -e "$REF_DIR" ] && mv "$SWAP/old" "$REF_DIR" && rm -rf "$SWAP"
+		[ -d "$SWAP/old" ] && echo "The old store is in $SWAP/old"
+		refuse "the new store cannot be moved to $REF_DIR"
+	fi
+	echo "SELF-HEAL: store reclone $REF_DIR"
+	rm -rf "$SWAP" || true
 }
 
 ref_repo() {
@@ -256,13 +277,9 @@ ref_repo() {
 	grant_token_env
 	cd "$REF_DIR"
 	if ! ref_steps; then
+		drop_token_env
 		cd "$SAVED_PWD"
-		probe_remote || { echo "Error: $URL not answering; keeping $REF_DIR" && exit 1; }
-		echo "SELF-HEAL: store reclone $REF_DIR"
-		rm -rf "$REF_DIR"
-		mkdir -p "$REF_DIR"
-		cd "$REF_DIR"
-		ref_steps || exit 1
+		reclone_store
 	elif [ "$REINIT" ]; then
 		echo "SELF-HEAL: store reinit $REF_DIR"
 	fi
