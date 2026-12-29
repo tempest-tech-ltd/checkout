@@ -2,6 +2,11 @@
 
 set -e
 
+# Each of these sends git to another repository than the one it stands in.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+	GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_CONFIG GIT_SHALLOW_FILE \
+	GIT_GRAFT_FILE
+
 usage() {
 	echo Usage: `basename $0` "--repo REPO_URL --ref-dir DIR [--target-dir DIR] [--target-ref GIT_REF] [--clean] [--debug]"
 	exit 1
