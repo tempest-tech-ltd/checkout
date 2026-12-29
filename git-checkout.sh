@@ -285,6 +285,9 @@ resolve_ref() {
 # modified. -B from origin/X, not from the commit id: that sets
 # branch.X.remote/merge, which is what makes a bare 'git push' later work.
 checkout() {
+	# git 2.43 answers a root tree it cannot read with an empty index, an
+	# empty work tree and exit 0; fixed upstream in February 2024.
+	git cat-file -p "$RESOLVED^{tree}" >/dev/null 2>&1 || return 1
 	case "$RESOLVED" in
 		refs/remotes/origin/* )
 			git checkout --force -B "$TARGET_REF" "$RESOLVED" || return 1 ;;

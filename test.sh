@@ -35,6 +35,19 @@ objects() { find "$1" -type f 2>/dev/null | wc -l | tr -d ' '; }
 # What a target holds itself, leaving out objects/info - where alternates live.
 own_objects() { find "$1" -type f 2>/dev/null | grep -v '/info/' | wc -l | tr -d ' '; }
 
+# Every file of origin's commit $2 is in directory $1 with its content.
+holds() {
+	local files f
+	files=$(git -C "$T/origin.git" ls-tree -r --name-only "$2") && [ "$files" ] || return 1
+	for f in $files; do
+		[ "$(git -C "$T/origin.git" show "$2:$f")" = "$(cat "$1/$f" 2>/dev/null)" ] || return 1
+	done
+}
+# Refused or repaired, either will do; exit 0 over other files will not.
+never_wrong() {
+	[ "$RC" != 0 ] || holds "$2" "$3" && ok "$1 (rc=$RC)" || bad "$1 (rc=0 and the files are not those of $3)"
+}
+
 RUN() { local wd=$1; shift; OUT=$(cd "$wd" && "$SH" "$SCRIPT" "$@" 2>&1); RC=$?; }
 
 # --- an origin with a couple of commits, and a work area ------------------
@@ -274,6 +287,23 @@ has "  fails on the object it cannot read" "bad object"
 has "  and rebuilds the target git dir in the same run" "$TARGET_HEAL"
 is  "  the ref is checked out" five "$(cat "$W/srcD/a")"
 is  "  and the work tree is kept" KEEPME "$(cat "$W/srcD/untracked-probe" 2>/dev/null)"
+
+# --- a store that lost the root tree of the wanted commit ----------------
+( cd "$T/seed" && git checkout -qb torn && echo t1 > a && git commit -qam t1 &&
+  git push -q "$T/origin.git" torn && git checkout -q main )
+RUN "$W" --repo "$T/origin.git" --ref-dir refE.git --target-dir srcE --target-ref torn
+rc_is "prep: a target on the commit before" 0
+( cd "$T/seed" && git checkout -q torn && echo t2 > a && git commit -qam t2 &&
+  git push -q "$T/origin.git" torn && git checkout -q main )
+RUN "$W" --repo "$T/origin.git" --ref-dir refE.git;  rc_is "prep: the store has the next one" 0
+TREE=$(git -C "$W/refE.git" rev-parse 'refs/remotes/origin/torn^{tree}')
+rm -f "$W/refE.git/objects/$(echo "$TREE" | sed 's|^..|&/|')"
+git -C "$W/refE.git" cat-file -e "$TREE" 2>/dev/null && bad "prep: its root tree is gone" || ok "prep: its root tree is gone"
+cp -R "$W/refE.git" "$W/refE2.git"
+RUN "$W" --repo "$T/origin.git" --ref-dir refE.git --target-dir srcE --target-ref torn
+never_wrong "a store without the root tree never empties a target at exit 0" "$W/srcE" torn
+RUN "$W" --repo "$T/origin.git" --ref-dir refE2.git --target-dir srcE2 --target-ref torn
+never_wrong "  nor passes an empty new target off as the commit" "$W/srcE2" torn
 
 # --- caller mistakes are not damage --------------------------------------
 git -C "$W/src" checkout -q -b local-work 2>/dev/null
