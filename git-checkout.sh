@@ -469,7 +469,20 @@ repair_target() {
 		attempt target_steps
 		[ "$RESULT" = 0 ] && return 0
 	fi
-	exit 1
+	# What is left sits in the work tree. Emptying it is for a commit that the
+	# origin still has under this name, so it is asked once more, always.
+	[ "$TARGET_REF" ] || exit 1
+	attempt clone_ref_repo "$REF_DIR"
+	[ "$RESULT" = 0 ] || refuse "$URL not answering; keeping $TARGET_DIR"
+	resolve_again
+	echo "SELF-HEAL: target reclone $TARGET_DIR"
+	# The directory stays, it can be a mount point.
+	find "$TARGET_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+	# Left are directories without write permission. Not chmod -R: a file can
+	# be a hard link to somebody's.
+	find "$TARGET_DIR" -mindepth 1 -type d -exec chmod u+rwx {} \; || true
+	find "$TARGET_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} + || true
+	target_steps
 }
 
 [ $# -eq 0 ] && usage
