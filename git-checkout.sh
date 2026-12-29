@@ -16,8 +16,8 @@ abs_path() {
 }
 
 gitm() {
-	local retries=5
-	local delay=2
+	local retries=$FETCH_RETRIES
+	local delay=$FETCH_DELAY
 	local count=0
 	while [ $count -lt $retries ]; do
 		if git "$@"; then
@@ -202,6 +202,12 @@ while [ $# -gt 0 ]; do
 done
 
 [ "$URL" ] && [ "$URL" = "${URL%.git}" ] && URL=$URL.git
+
+# Only the tests turn these down; a run in CI gets the defaults.
+FETCH_RETRIES=5
+FETCH_DELAY=2
+case "$GIT_FETCH_RETRIES" in '' | *[!0-9]* ) ;; * ) FETCH_RETRIES=$GIT_FETCH_RETRIES ;; esac
+case "$GIT_FETCH_DELAY" in '' | *[!0-9]* ) ;; * ) FETCH_DELAY=$GIT_FETCH_DELAY ;; esac
 
 if [ -z "$REF_DIR" ]; then
 	:
