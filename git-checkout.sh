@@ -51,6 +51,19 @@ set_git_cfg() {
 	add_refspec '+refs/pull/*/merge:refs/remotes/origin/pull/*/merge'
 }
 
+# The remote and the refspecs are named here as well as in the config: a bare
+# 'git fetch' follows branch.<current>.remote, and a refspec that an included
+# config file adds survives set_git_cfg. Either one leaves origin/X behind and
+# the checkout green on an older commit. Tags are a refspec too: git ignores
+# --prune-tags once a refspec is on the command line.
+fetch_origin() {
+	gitm "$@" fetch --prune --force --recurse-submodules=no origin \
+		'+refs/heads/*:refs/remotes/origin/*' \
+		'+refs/tags/*:refs/tags/*' \
+		'+refs/pull/*/head:refs/remotes/origin/pull/*/head' \
+		'+refs/pull/*/merge:refs/remotes/origin/pull/*/merge'
+}
+
 creds() {
 	echo -n "x-access-token:$GITHUB_TOKEN" | base64 | tr -d '\n'
 }
@@ -144,7 +157,7 @@ ref_steps() {
 	set_git_cfg || return 1
 	# A token an older version of this script left in the store.
 	git config --unset-all http.extraHeader 2>/dev/null || true
-	gitm -c gc.auto=0 fetch --prune --prune-tags --tags --force || return 1
+	fetch_origin -c gc.auto=0 || return 1
 	return 0
 }
 
@@ -289,7 +302,7 @@ checkout() {
 }
 
 target_steps() {
-	gitm fetch --prune --prune-tags --tags --force --recurse-submodules=no || return 1
+	fetch_origin || return 1
 	# Before clean: a typo in 'ref:' must not cost the caller their build dir.
 	[ "$TARGET_REF" ] && resolve_ref
 	if [ "$CLEAN" ]; then

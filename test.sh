@@ -421,6 +421,28 @@ RUN "$W" "${ARGS[@]}";                        rc_is "a negative refspec in the s
 is  "  does not hold the store back either" seven "$(cat "$W/src/a")"
 is  "  with our refspecs restored there too" 3 "$(git -C "$W/ref.git" config --get-all remote.origin.fetch | wc -l | tr -d ' ')"
 
+# --- the fetch itself says where from and what --------------------------
+# A bare 'git fetch' asks the remote of the current branch, and an included
+# file adds refspecs that no rewrite of the config takes out.
+git clone -q --bare "$T/origin.git" "$T/backup.git"
+printf '[remote "origin"]\n\tfetch = ^refs/heads/main\n' > "$T/include"
+for REPO in src ref.git; do
+	git -C "$W/$REPO" remote add backup "$T/backup.git"
+	git -C "$W/$REPO" config "branch.$(git -C "$W/$REPO" symbolic-ref --short HEAD).remote" backup
+	advance "backup-$REPO"
+	RUN "$W" "${ARGS[@]}";                rc_is "a current branch that follows another remote, in $REPO" 0
+	is  "  does not keep the checkout behind" "backup-$REPO" "$(cat "$W/src/a")"
+	is  "  nor the store" "$(git -C "$T/origin.git" rev-parse main)" "$(git -C "$W/ref.git" rev-parse refs/remotes/origin/main)"
+	git -C "$W/$REPO" remote remove backup
+
+	git -C "$W/$REPO" config include.path "$T/include"
+	advance "include-$REPO"
+	RUN "$W" "${ARGS[@]}";                rc_is "a refspec from an included file, in $REPO" 0
+	is  "  does not keep the checkout behind" "include-$REPO" "$(cat "$W/src/a")"
+	is  "  nor the store" "$(git -C "$T/origin.git" rev-parse main)" "$(git -C "$W/ref.git" rev-parse refs/remotes/origin/main)"
+	git -C "$W/$REPO" config --unset include.path
+done
+
 # --- the alternates file is this script's to write -----------------------
 rm -rf "$W/srcA"
 RUN "$W" --repo "$T/origin.git" --ref-dir ref.git --target-dir srcA --target-ref main
@@ -477,7 +499,7 @@ is  "  which now has the commit" "$(git -C "$W/srcP" rev-parse HEAD)" "$(git -C 
 # --- nonsense in the retry knobs -----------------------------------------
 OUT=$(cd "$W" && GIT_FETCH_RETRIES=lots "$SH" "$SCRIPT" "${ARGS[@]}" 2>&1); RC=$?
 rc_is "a retry count that is not a number" 0
-is  "  and the ref is checked out" seven "$(cat "$W/src/a")"
+is  "  and the ref is checked out" "$(git -C "$T/origin.git" show main:a)" "$(cat "$W/src/a")"
 rm -rf "$W/refN.git"
 OUT=$(cd "$W" && GIT_FETCH_DELAY=soon "$SH" "$SCRIPT" --repo "$T/nope.git" --ref-dir refN.git 2>&1); RC=$?
 rc_is "a retry delay that is not a number, on a fetch that fails" 1
