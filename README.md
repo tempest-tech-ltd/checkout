@@ -113,13 +113,27 @@ repair step from the list above, and the normal work of `clean: true`.
 
 - The ref does not exist, or it does not lead to a commit.
 - The server does not answer, or it answers and sends no data. A fetch is tried
-  five times.
+  five times, with a pause after each try. If all five fail, the next repair
+  step fetches again and has five tries too: for the common repository that is
+  a new clone, which is dropped when it fails. With the server away these pauses
+  add up to about two minutes.
 - The branch or tag moves or disappears while a repair is running. The next run
   takes the new commit.
-- One of the directories belongs to another repository: it has another origin,
-  or commits of its own and no origin. The same goes for a bare repository or a
-  linked worktree given as `path`, and for a directory with other files given as
-  `common-path`.
+- `path` belongs to another repository: it has another origin, or no origin and
+  commits or staged files of its own. It does not matter whether `.git` is a
+  directory or a link to another place. A bare repository, a linked worktree and
+  a submodule are refused too.
+- `common-path` belongs to another repository: it has another origin, or no
+  origin and branches of its own, or it is the `.git` of a checkout. A directory
+  with other files is refused too, but only if it has no folder `refs`. **With a
+  folder of that name it is taken for a common repository**: the action writes
+  git files into it, and deletes all of it if step 3 above replaces it.
+- In the git files of one of the two directories, `config`, `index`,
+  `packed-refs`, or something in `refs` or `logs` is a symlink. `objects` may be
+  one.
+- The checkout has lost both `.git/config` and `.git/objects/info/alternates`,
+  for example in a power loss. Then nothing shows that it is not somebody's own
+  repository, and every run fails. Delete the checkout directory by hand.
 - The checkout needs a new `.git`, and a linked worktree (`git worktree add`)
   still uses the old one.
 
@@ -134,6 +148,10 @@ files in it are deleted.
   a job that died. While the common repository is replaced, git commands in its
   other checkouts can fail.
 - Neither of the two directories may be inside the other.
+- The directory that holds the common repository must be writable, and the
+  common repository itself must not be a mount point. For a volume, use a
+  directory inside it. Otherwise a damaged common repository cannot be replaced
+  (step 3 above), and every run fails until you repair it by hand.
 - A job that is killed while it replaces the common repository can leave one
   directory beside it, with a dot and six characters added to the name:
   `<common-path>.XXXXXX`. Later runs do not remove it. After a later run has
