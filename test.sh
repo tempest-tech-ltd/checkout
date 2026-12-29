@@ -509,6 +509,8 @@ t "a .git file that leads to another url" theirs checkout apart \
 	"git clone -q --separate-git-dir gitdir tree apart; git -C apart config remote.origin.url $URL2"
 t "a linked worktree of our url" theirs checkout linked \
 	'git -C tree config remote.origin.url "$URL"; git -C tree worktree add -q -b linked ../linked; echo edited > linked/a'
+t "  with a .git file that ends in CR LF" theirs checkout linked 'git -C tree config remote.origin.url "$URL"
+	git -C tree worktree add -q -b linked ../linked; echo edited > linked/a; printf "%s\r\n" "$(cat linked/.git)" > crlf; cat crlf > linked/.git'
 t "a submodule of our url" theirs checkout tree/module '
 	mkdir tree/.git/modules; git clone -q --separate-git-dir tree/.git/modules/m bare tree/module; echo edited > tree/module/a
 	git -C tree/module config remote.origin.url "$URL"; git -C tree/module config core.worktree ../../../module'

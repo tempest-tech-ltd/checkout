@@ -230,7 +230,7 @@ check_target() {
 	if [ -L "$GDIR" ] || [ -f "$GDIR" ]; then
 		# Only the link would go, unless the other end counts on it.
 		if [ -f "$GDIR" ]; then
-			GDIR=`sed -n 's/^gitdir: //p' "$GDIR"`
+			GDIR=`sed -n 's/^gitdir: //p' "$GDIR" | tr -d '\r'`
 			[ "$GDIR" ] || return 0
 			case "$GDIR" in /* | ?:* ) ;; * ) GDIR=$TARGET_DIR/$GDIR ;; esac
 		fi
