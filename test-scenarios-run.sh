@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs test-scenarios.sh and compares the result with test-scenarios-known.txt,
-# the list of the cases that fail by decision. Exit 0: those cases failed, the
-# others passed.
+# the list of the cases that fail by decision. Exit 0: those cases failed for
+# the reason given there, the others passed.
 #
 #   ./test-scenarios-run.sh            run under bash
 #   SH=dash ./test-scenarios-run.sh    run the script under dash
@@ -32,12 +32,20 @@ while IFS=$'\t' read -r NAME RESULT; do
 		FAIL)
 			WANT_RC=1
 			known "$NAME" || red_case "$NAME" "fails, and is not in the list"
-			# These two may fail only as a refusal that wrote nothing into the
-			# other repository.
-			case $NAME in metadata-*-refs)
-				cmp -s "$R/$NAME/donor-refs-before" "$R/$NAME/donor-refs-after" ||
-					red_case "$NAME" "does not show the refs of the other repository unchanged" ;;
-			esac ;;
+			# A case of the list may fail only for the reason the list gives. The
+			# last line of its log is the check that stopped it.
+			WHY=
+			case $NAME in
+				metadata-*-refs)
+					WHY='checkout returned nonzero'
+					cmp -s "$R/$NAME/donor-refs-before" "$R/$NAME/donor-refs-after" ||
+						red_case "$NAME" "does not show the refs of the other repository unchanged" ;;
+				held-skip)
+					WHY='tracked path differs: sub/b'
+					[ ! -e "$R/$NAME/target/sub/b" ] || red_case "$NAME" "leaves a file with other content, not a missing one" ;;
+			esac
+			[ -z "$WHY" ] || [ "$(tail -n 1 "$R/$NAME/case.log")" = "FAIL: $WHY" ] ||
+				red_case "$NAME" "fails for another reason than '$WHY'" ;;
 		SKIP)
 			# What the suite cannot set up without symlinks, or where directory
 			# permissions do not stop a delete.
