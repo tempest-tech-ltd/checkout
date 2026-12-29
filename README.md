@@ -159,6 +159,9 @@ work of your own.
 - **Files marked with `git update-index --skip-worktree`, without a sparse
   checkout.** The step succeeds, and such a file can be missing or changed. Do
   not set this mark in a checkout that the action updates.
+- **On Windows, a tracked file that was changed and kept its size and its
+  modification time.** Git for Windows does not see such a change. The step
+  succeeds and the file stays changed, also with `clean: true`.
 - **A branch on the server named like a pull request**, for example
   `pull/7/merge`. While pull request 7 has a ref of that name, every run fails,
   for any `ref`, with
