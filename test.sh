@@ -496,6 +496,31 @@ BEFORE=$(state "$W/srcV")
 EVENT refs/pull/42/merge 42/merge
 refused "nor does the event of that pull request" "$W/srcV" "$BEFORE"
 
+# --- a branch on the server named like a pull ref ------------------------
+# Both are fetched to origin/pull/42/merge, so that name alone does not say
+# which of the two is there.
+publish branch-pull refs/heads/pull/42/merge
+BEFORE=$(state "$W/srcV")
+EVENT refs/pull/42/merge 42/merge
+refused "a pull request event does not take a branch of its name" "$W/srcV" "$BEFORE"
+BEFORE=$(state "$W/srcV2")
+NAMED pull/42/merge
+refused "nor does the plain name" "$W/srcV2" "$BEFORE"
+NAMED refs/heads/pull/42/merge;               rc_is "the branch by its full ref" 0
+is  "  is that branch" branch-pull "$(cat "$W/srcV2/a")"
+NAMED main;                                   rc_is "another branch beside it" 0
+is  "  is not affected" main "$(cat "$W/srcV2/a")"
+
+unpublish refs/heads/pull/42/merge
+publish pull-back refs/pull/42/merge
+BEFORE=$(state "$W/srcV2")
+NAMED refs/heads/pull/42/merge
+refused "the full branch ref does not take the pull request" "$W/srcV2" "$BEFORE"
+NAMED pull/42/merge;                          rc_is "the pull request once the branch is gone" 0
+is  "  is the pull request" pull-back "$(cat "$W/srcV2/a")"
+EVENT refs/pull/42/merge 42/merge;            rc_is "  and so is its event" 0
+is  "  with the same files" pull-back "$(cat "$W/srcV/a")"
+
 # --- a wrong repository is a caller mistake, never repaired -------------
 git -c init.defaultBranch=main init -q --bare "$T/other.git"
 ( cd "$T/seed" && git push -q "$T/other.git" main )

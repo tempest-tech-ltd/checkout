@@ -55,13 +55,16 @@ set_git_cfg() {
 # 'git fetch' follows branch.<current>.remote, and a refspec that an included
 # config file adds survives set_git_cfg. Either one leaves origin/X behind and
 # the checkout green on an older commit. Tags are a refspec too: git ignores
-# --prune-tags once a refspec is on the command line.
+# --prune-tags once a refspec is on the command line. The last one marks a
+# branch named like a pull ref: both land on origin/pull/N/merge, and only the
+# mark tells them apart (see resolve_ref).
 fetch_origin() {
 	gitm "$@" fetch --prune --force --recurse-submodules=no origin \
 		'+refs/heads/*:refs/remotes/origin/*' \
 		'+refs/tags/*:refs/tags/*' \
 		'+refs/pull/*/head:refs/remotes/origin/pull/*/head' \
-		'+refs/pull/*/merge:refs/remotes/origin/pull/*/merge'
+		'+refs/pull/*/merge:refs/remotes/origin/pull/*/merge' \
+		'+refs/heads/pull/*:refs/checkout/heads/pull/*'
 }
 
 creds() {
@@ -278,8 +281,13 @@ resolve_ref() {
 	TAG=$TARGET_REF
 	if is_pull "${TARGET_REF#refs/}"; then
 		BRANCH=${TARGET_REF#refs/} TAG=
+		git show-ref --verify --quiet "refs/checkout/heads/$BRANCH" &&
+			echo "Error: $BRANCH is a branch on the remote, not a pull request" && exit 1
 	else
 		case "$TARGET_REF" in
+			refs/heads/pull/* )
+				BRANCH=${TARGET_REF#refs/heads/} TAG=
+				git show-ref --verify --quiet "refs/checkout/heads/$BRANCH" || BRANCH= ;;
 			refs/heads/* ) BRANCH=${TARGET_REF#refs/heads/} TAG= ;;
 			refs/tags/* ) BRANCH= TAG=${TARGET_REF#refs/tags/} ;;
 			refs/* ) BRANCH= TAG= ;;
