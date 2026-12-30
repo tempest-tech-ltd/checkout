@@ -198,17 +198,23 @@ EOF
 
 checkout() {
 	cd "$TARGET_DIR"
+	# With a sparse checkout, or a root tree that does not read, git leaves out
+	# files and says exit 0. The setting alone, without patterns, does nothing.
+	[ "$(git config --bool core.sparseCheckout)" = true ] && [ -e .git/info/sparse-checkout ] &&
+		fail "a sparse checkout in $TARGET_DIR"
+	git cat-file -p "$WANT^{tree}" > /dev/null
 	case "$REF" in
 		refs/heads/* | refs/pull/*)
 			BRANCH=${REF#refs/}
 			BRANCH=${BRANCH#heads/}
-			git checkout -B "$BRANCH" "$WANT"
+			git checkout --force -B "$BRANCH" "$WANT"
 			# For a later push. Not from origin/$BRANCH: the second fetch can
 			# have moved or deleted it.
 			git config "branch.$BRANCH.remote" origin
 			git config "branch.$BRANCH.merge" "$REF" ;;
-		*) git checkout --detach "$WANT" ;;
+		*) git checkout --force --detach "$WANT" ;;
 	esac
+	[ "$(git rev-parse HEAD)" = "$WANT" ] || fail "HEAD is not $WANT"
 	cd - > /dev/null
 }
 
