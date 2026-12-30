@@ -88,12 +88,52 @@ set_git_cfg() {
 }
 
 # Names the origin and its refs. A plain 'git fetch' takes them from the config:
-# the remote of the current branch, and refspecs from an included file.
+# the remote of the current branch, and refspecs from an included file. The last
+# one marks a branch that has the name of a pull request: git puts both under the
+# same origin/pull/N/merge.
 fetch() {
 	gitm "$@" fetch --prune --force --recurse-submodules=no origin \
 		'+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*' \
 		'+refs/pull/*/head:refs/remotes/origin/pull/*/head' \
-		'+refs/pull/*/merge:refs/remotes/origin/pull/*/merge'
+		'+refs/pull/*/merge:refs/remotes/origin/pull/*/merge' \
+		'+refs/heads/pull/*:refs/checkout/heads/pull/*'
+}
+
+# find_ref <full name on the origin>: prints the id that the common repository
+# has for it since its fetch.
+find_ref() {
+	case "$1" in
+		refs/tags/*) ;;
+		refs/heads/pull/*) set -- "refs/checkout/${1#refs/}" ;;
+		refs/heads/*) set -- "refs/remotes/origin/${1#refs/heads/}" ;;
+		refs/pull/*)
+			find_ref "refs/heads/${1#refs/}" > /dev/null && return 1
+			set -- "refs/remotes/origin/${1#refs/}" ;;
+		*) return 1 ;;
+	esac
+	git -C "$REF_DIR" rev-parse --verify --quiet "$1"
+}
+
+# REF is the full name of TARGET_REF on the origin, empty for a commit id. WANT
+# is its commit, and stays the wanted one until the end of the run. A plain name
+# is a branch, then a tag. A full one, or that of a pull request, is that ref or
+# nothing.
+resolve_ref() {
+	case "$TARGET_REF" in
+		refs/*) REF=$TARGET_REF ;;
+		pull/[0-9]*/head | pull/[0-9]*/merge) REF=refs/$TARGET_REF ;;
+		*)
+			REF=refs/heads/$TARGET_REF
+			find_ref "$REF" || REF=refs/tags/$TARGET_REF
+			find_ref "$REF" || REF= ;;
+	esac
+	if [ "$REF" ]; then
+		WANT=$(find_ref "$REF") || fail "the origin has no $TARGET_REF"
+	else
+		case "$TARGET_REF" in *[!0-9a-fA-F]*) fail "the origin has no $TARGET_REF" ;; esac
+		WANT=$TARGET_REF
+	fi
+	WANT=$(git -C "$REF_DIR" rev-parse --verify "$WANT^{commit}") || fail "$TARGET_REF is no commit of the origin"
 }
 
 # guess_repo <the directory with the config>: stops at a repository that is not
@@ -158,11 +198,17 @@ EOF
 
 checkout() {
 	cd "$TARGET_DIR"
-	if [ "$(git branch --remotes --list origin/$TARGET_REF)" ]; then
-		git checkout -B $TARGET_REF origin/$TARGET_REF
-	else
-		git checkout $TARGET_REF
-	fi
+	case "$REF" in
+		refs/heads/* | refs/pull/*)
+			BRANCH=${REF#refs/}
+			BRANCH=${BRANCH#heads/}
+			git checkout -B "$BRANCH" "$WANT"
+			# For a later push. Not from origin/$BRANCH: the second fetch can
+			# have moved or deleted it.
+			git config "branch.$BRANCH.remote" origin
+			git config "branch.$BRANCH.merge" "$REF" ;;
+		*) git checkout --detach "$WANT" ;;
+	esac
 	cd - > /dev/null
 }
 
@@ -238,6 +284,7 @@ fi
 find "$REF_DIR" ${TARGET_DIR:+"$TARGET_DIR/.git"} -name '*.lock' -type f -delete 2>/dev/null || true
 
 update_ref_repo
+[ "$TARGET_REF" ] && resolve_ref
 if [ "$TARGET_DIR" ]; then
 	update_target_repo
 	[ "$CLEAN" ] && clean
