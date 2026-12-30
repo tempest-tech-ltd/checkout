@@ -218,6 +218,22 @@ checkout() {
 	cd - > /dev/null
 }
 
+target_steps() {
+	update_target_repo
+	[ "$CLEAN" ] && clean
+	[ "$TARGET_REF" ] && checkout
+	keep_token
+}
+
+# Runs a function under 'set -e' in a shell of its own. Its exit code goes to
+# RESULT: behind 'if' or '||' the shell would switch 'set -e' off in it.
+attempt() {
+	set +e
+	( set -e; "$@" )
+	RESULT=$?
+	set -e
+}
+
 
 [ $# -eq 0 ] && usage
 
@@ -291,12 +307,12 @@ find "$REF_DIR" ${TARGET_DIR:+"$TARGET_DIR/.git"} -name '*.lock' -type f -delete
 
 update_ref_repo
 [ "$TARGET_REF" ] && resolve_ref
-if [ "$TARGET_DIR" ]; then
-	update_target_repo
-	[ "$CLEAN" ] && clean
-fi
+[ "$TARGET_DIR" ] || exit 0
+attempt target_steps
+[ "$RESULT" = 0 ] && exit 0
 
-[ "$TARGET_REF" ] && checkout
-[ "$TARGET_DIR" ] && keep_token
-
-exit 0
+# The repair. Every step is done once, and the first success ends the run.
+echo "Repair: a new .git in $TARGET_DIR"
+rm -rf "$TARGET_DIR/.git"
+attempt target_steps
+exit $RESULT
