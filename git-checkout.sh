@@ -6,6 +6,12 @@ set -e
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
 	GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_CONFIG GIT_SHALLOW_FILE GIT_GRAFT_FILE
 
+# Out of the environment, where a filter that git starts would find the token,
+# and before --debug turns the trace on.
+unset CREDS
+[ "$GITHUB_TOKEN" ] && CREDS=$(echo -n "x-access-token:$GITHUB_TOKEN" | base64 | tr -d '\n')
+unset GITHUB_TOKEN CHECKOUT_TOKEN
+
 usage() {
 	echo Usage: `basename $0` "[--repo REPO_URL] [--ref-dir DIR] [--target-dir DIR] [--target-ref GIT_REF] [--clean] [--debug]"
 	exit 1
@@ -27,7 +33,13 @@ git() {
 		-c core.trustctime=true -c core.checkStat=default "$@"
 }
 
-gitm() {
+# Only this process gets the token, and no trace of it is printed.
+gitm() (
+	set +x
+	if [ "$CREDS" ]; then
+		export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader
+		export GIT_CONFIG_VALUE_0="Authorization: basic $CREDS"
+	fi
 	local retries=${GIT_FETCH_RETRIES:-5}
 	local delay=${GIT_FETCH_DELAY:-2}
 	local count=0
@@ -41,7 +53,13 @@ gitm() {
 		delay=$((delay * 2))
 	done
 	return 1
-}
+)
+
+# For a later push. The common repository serves other jobs and never has it.
+keep_token() (
+	set +x
+	[ -z "$CREDS" ] || git -C "$TARGET_DIR" config http.extraHeader "Authorization: basic $CREDS"
+)
 
 add_refspec() {
 	local spec="$1"
@@ -51,10 +69,8 @@ add_refspec() {
 }
 
 set_git_cfg() {
-	if [ "$URL" = "https://${URL#https://}" ] && [ "$GITHUB_TOKEN" ]; then
-		CREDS=$(echo -n "x-access-token:$GITHUB_TOKEN" | base64 | tr -d '\n')
-		git config http.extraHeader "Authorization: basic $CREDS"
-	fi
+	[ "$URL" = "https://${URL#https://}" ] || CREDS=
+	git config --unset-all http.extraHeader || [ $? = 5 ]
 	add_refspec '+refs/pull/*/head:refs/remotes/origin/pull/*/head'
 	add_refspec '+refs/pull/*/merge:refs/remotes/origin/pull/*/merge'
 }
@@ -233,5 +249,6 @@ else
 fi
 
 [ "$TARGET_REF" ] && checkout
+[ "$TARGET_DIR" ] && keep_token
 
 exit 0
