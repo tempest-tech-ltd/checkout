@@ -101,7 +101,8 @@ fetch() {
 }
 
 # find_ref <full name on the origin>: prints the id that the common repository
-# has for it since its fetch.
+# has for it since its fetch. Not with 'git rev-parse': that also takes an
+# expression such as main~1, and looks for the name in other places.
 find_ref() {
 	case "$1" in
 		refs/tags/*) ;;
@@ -112,7 +113,7 @@ find_ref() {
 			set -- "refs/remotes/origin/${1#refs/}" ;;
 		*) return 1 ;;
 	esac
-	git -C "$REF_DIR" rev-parse --verify --quiet "$1"
+	git -C "$REF_DIR" show-ref --verify --hash "$1" 2> /dev/null
 }
 
 # REF is the full name of TARGET_REF on the origin, empty for a commit id. WANT
@@ -131,10 +132,10 @@ resolve_ref() {
 	if [ "$REF" ]; then
 		WANT=$(find_ref "$REF") || fail "the origin has no $TARGET_REF"
 	else
-		case "$TARGET_REF" in *[!0-9a-fA-F]*) fail "the origin has no $TARGET_REF" ;; esac
-		WANT=$TARGET_REF
+		# The objects with an id that begins like this, and never a name.
+		WANT=$(git -C "$REF_DIR" rev-parse --disambiguate="$TARGET_REF")
 	fi
-	WANT=$(git -C "$REF_DIR" rev-parse --verify "$WANT^{commit}") || fail "$TARGET_REF is no commit of the origin"
+	WANT=$(git -C "$REF_DIR" rev-parse --verify "$WANT^{commit}") || fail "the origin has no commit $TARGET_REF"
 }
 
 # guess_repo <the directory with the config>: stops at a repository that is not
