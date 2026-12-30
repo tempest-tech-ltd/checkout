@@ -342,8 +342,9 @@ attempt target_steps
 [ "$RESULT" = 0 ] && exit 0
 
 # The objects of the commit, read from the common repository. 'git rev-list'
-# says exit 0 for an empty object file, but it does print an error.
-if [ "$(git -C "$REF_DIR" rev-list --objects --verify-objects --no-walk "$WANT" 2>&1 > /dev/null)" ]; then
+# says exit 0 for an empty object file, but it does print an error. The trace of
+# --debug is no error.
+if [ "$(set +x; git -C "$REF_DIR" rev-list --objects --verify-objects --no-walk "$WANT" 2>&1 > /dev/null)" ]; then
 	replace_ref_repo
 	attempt target_steps
 	[ "$RESULT" = 0 ] && exit 0
