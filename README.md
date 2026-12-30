@@ -63,6 +63,10 @@ The step then repairs it. Each repair is done once in a run.
   does not read:** a new one is cloned beside it, as `<common-path>.new-clone`,
   and takes its place when it is complete. This is a full download, and the disk
   needs room for both. If the clone fails, the old one stays and the step fails.
+- **The checkout still fails, and the remote answers:** everything in `path` is
+  deleted, also with `clean: false`, and checked out again. Build output is lost.
+  The cause can be outside the checkout, a full disk or a git filter that fails.
+  Then the step still fails, and the files are gone.
 
 A fetch is tried 5 times, with a pause of 2 seconds that doubles after each try.
 `GIT_FETCH_RETRIES` and `GIT_FETCH_DELAY` in the environment change that.

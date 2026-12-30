@@ -334,6 +334,8 @@ attempt target_steps
 [ "$RESULT" = 0 ] && exit 0
 
 # The repair. Every step is done once, and the first success ends the run.
+# Without a ref nothing would be checked out again.
+[ "$TARGET_REF" ] || exit $RESULT
 echo "Repair: a new .git in $TARGET_DIR"
 rm -rf "$TARGET_DIR/.git"
 attempt target_steps
@@ -341,8 +343,15 @@ attempt target_steps
 
 # The objects of the commit, read from the common repository. 'git rev-list'
 # says exit 0 for an empty object file, but it does print an error.
-if [ "$TARGET_REF" ] && [ "$(git -C "$REF_DIR" rev-list --objects --verify-objects --no-walk "$WANT" 2>&1 > /dev/null)" ]; then
+if [ "$(git -C "$REF_DIR" rev-list --objects --verify-objects --no-walk "$WANT" 2>&1 > /dev/null)" ]; then
 	replace_ref_repo
 	attempt target_steps
+	[ "$RESULT" = 0 ] && exit 0
 fi
-exit $RESULT
+
+# The last step is for an error on this machine that is still there. It deletes
+# the untracked files too, also without --clean.
+[ "$RESULT" = 2 ] && fail "the origin does not answer, $TARGET_DIR keeps its files"
+echo "Repair: everything in $TARGET_DIR is deleted and checked out again"
+find "$TARGET_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+target_steps

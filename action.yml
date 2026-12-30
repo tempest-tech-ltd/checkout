@@ -20,7 +20,9 @@ inputs:
       A branch, tag or SHA to checkout
       Default: the full ref of the event (refs/heads/..., refs/tags/..., refs/pull/N/merge)
   clean:
-    description: 'Whether to clean working directory or not'
+    description: |
+      Whether to clean working directory or not.
+      The last repair deletes untracked files without it too, see the README.
     default: true
 runs:
   using: 'composite'
