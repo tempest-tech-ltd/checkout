@@ -75,18 +75,25 @@ keep_token() (
 	[ -z "$CREDS" ] || git -C "$TARGET_DIR" config http.extraHeader "Authorization: basic $CREDS"
 )
 
-add_refspec() {
-	local spec="$1"
-	if ! git config --get-all remote.origin.fetch | grep -Fqx "$spec"; then
-		git config --add remote.origin.fetch "$spec"
-	fi
+# set_git_cfg <the git dir>: writes the settings of the origin anew. A step can
+# leave a refspec behind that excludes a branch, and an older run its token.
+set_git_cfg() {
+	# From a repository it cannot read git goes up to the next one.
+	[ "$(git rev-parse --git-dir)" = "$1" ] || fail "git cannot work in $PWD"
+	git config --replace-all remote.origin.url "$URL"
+	git config --replace-all remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+	git config --add remote.origin.fetch '+refs/pull/*/head:refs/remotes/origin/pull/*/head'
+	git config --add remote.origin.fetch '+refs/pull/*/merge:refs/remotes/origin/pull/*/merge'
+	git config --unset-all http.extraHeader || [ $? = 5 ]
 }
 
-set_git_cfg() {
-	[ "$URL" = "https://${URL#https://}" ] || CREDS=
-	git config --unset-all http.extraHeader || [ $? = 5 ]
-	add_refspec '+refs/pull/*/head:refs/remotes/origin/pull/*/head'
-	add_refspec '+refs/pull/*/merge:refs/remotes/origin/pull/*/merge'
+# Names the origin and its refs. A plain 'git fetch' takes them from the config:
+# the remote of the current branch, and refspecs from an included file.
+fetch() {
+	gitm "$@" fetch --prune --force --recurse-submodules=no origin \
+		'+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*' \
+		'+refs/pull/*/head:refs/remotes/origin/pull/*/head' \
+		'+refs/pull/*/merge:refs/remotes/origin/pull/*/merge'
 }
 
 # guess_repo <the directory with the config>: stops at a repository that is not
@@ -99,40 +106,22 @@ guess_repo() {
 	[ "${GURL:-$URL}" = "$URL" ] || fail "repo mismatch $URL vs $GURL"
 }
 
-clone_ref_repo() {
-	cd "$REF_DIR"
-	git init --bare
-	git remote add origin "$URL"
-	set_git_cfg
-	gitm fetch --prune --prune-tags --tags --force
-	cd - > /dev/null
-}
-
+# 'git init' makes a new repository, and in one that is there it brings back a
+# HEAD or a directory that was lost. The objects stay.
 update_ref_repo() {
 	cd "$REF_DIR"
-	set_git_cfg
-	gitm -c gc.auto=0 fetch --prune --prune-tags --tags --force
-	cd - > /dev/null
-}
-
-clone_target_repo() {
-	cd "$TARGET_DIR"
-	git init
-	git remote add origin "$URL"
-	set_git_cfg
-	echo "$REF_DIR"/objects > .git/objects/info/alternates
-	gitm fetch --prune --prune-tags --tags --force
+	git init --bare
+	set_git_cfg .
+	fetch -c gc.auto=0
 	cd - > /dev/null
 }
 
 update_target_repo() {
 	cd "$TARGET_DIR"
-	set_git_cfg
-	if [ -s .git/objects/info/alternates ]; then
-		GREF_DIR=$(dirname "$(cat .git/objects/info/alternates)")
-		[ "$REF_DIR" = "$GREF_DIR" ] || fail "ref-dir mismatch $REF_DIR vs $GREF_DIR"
-	fi
-	gitm fetch --prune --prune-tags --tags --force --recurse-submodules=no
+	git init
+	set_git_cfg .git
+	echo "$REF_DIR"/objects > .git/objects/info/alternates
+	fetch
 	cd - > /dev/null
 }
 
@@ -234,6 +223,7 @@ own_dir "$REF_DIR"
 REF_DIR=$DIR
 guess_repo "$REF_DIR"
 [ -z "$URL" ] && echo Error: repo not defined && usage
+[ "$URL" = "https://${URL#https://}" ] || CREDS=
 [ -d "$REF_DIR/refs" ] || [ -d "$REF_DIR/objects" ] || [ -z "$(ls -A "$REF_DIR")" ] ||
 	fail "$REF_DIR has files and is no common repository"
 if [ "$TARGET_DIR" ]; then
@@ -247,19 +237,10 @@ fi
 # One run at a time uses the two, so a lock is one that a dead run left.
 find "$REF_DIR" ${TARGET_DIR:+"$TARGET_DIR/.git"} -name '*.lock' -type f -delete 2>/dev/null || true
 
-if [ "$(ls -A "$REF_DIR")" ]; then
-	update_ref_repo
-else
-	clone_ref_repo
-fi
-
-if [ -z "$TARGET_DIR" ]; then
-	:
-elif [ -d "$TARGET_DIR/.git" ]; then
+update_ref_repo
+if [ "$TARGET_DIR" ]; then
 	update_target_repo
 	[ "$CLEAN" ] && clean
-else
-	clone_target_repo
 fi
 
 [ "$TARGET_REF" ] && checkout
