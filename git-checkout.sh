@@ -78,8 +78,9 @@ keep_token() (
 # set_git_cfg <the git dir>: writes the settings of the origin anew. A step can
 # leave a refspec behind that excludes a branch, and an older run its token.
 set_git_cfg() {
-	# From a repository it cannot read git goes up to the next one.
-	[ "$(git rev-parse --git-dir)" = "$1" ] || fail "git cannot work in $PWD"
+	# From a repository it cannot read git goes up to the next one, and
+	# core.worktree sends it to another directory. Then this prints more.
+	[ "$(git rev-parse --git-dir --show-cdup)" = "$1" ] || fail "git does not work in $PWD"
 	git config --replace-all remote.origin.url "$URL"
 	git config --replace-all remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
 	git config --add remote.origin.fetch '+refs/pull/*/head:refs/remotes/origin/pull/*/head'
