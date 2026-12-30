@@ -141,7 +141,7 @@ resolve_ref() {
 # guess_repo <the directory with the config>: stops at a repository that is not
 # ours, or that has a link in it: git would write through it into another one.
 guess_repo() {
-	[ ! -f "$1" ] && [ -z "$(find "$1" -name hooks -prune -o -type l -print 2>/dev/null)" ] ||
+	[ ! -f "$1" ] && [ -z "$(find "$1" -type l -print -o -name hooks -prune 2>/dev/null)" ] ||
 		fail "$1 is a file, or has a symlink in it"
 	GURL=$(git config --file "$1/config" remote.origin.url) || true
 	URL=${URL:-$GURL}

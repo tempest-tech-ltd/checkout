@@ -81,7 +81,7 @@ A fetch is tried 5 times, with a pause of 2 seconds that doubles after each try.
 - One run at a time uses a common repository or a checkout. Lock files of git
   that are there at the start are deleted.
 - The step fails if one directory is inside the other, if a path has `..` in it,
-  if a repository has a symlink in it (other than a hook), and if `.git` is a
+  if a repository has a symlink in it (other than a single hook), and if `.git` is a
   file, as in a submodule.
 
 # Known limits
