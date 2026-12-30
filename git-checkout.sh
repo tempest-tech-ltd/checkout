@@ -13,16 +13,30 @@ unset CREDS
 unset GITHUB_TOKEN CHECKOUT_TOKEN
 
 usage() {
-	echo Usage: `basename $0` "[--repo REPO_URL] [--ref-dir DIR] [--target-dir DIR] [--target-ref GIT_REF] [--clean] [--debug]"
+	echo Usage: `basename $0` "[--repo REPO_URL] --ref-dir DIR [--target-dir DIR] [--target-ref GIT_REF] [--clean] [--debug]"
+	exit 1
+}
+
+fail() {
+	echo "Error: $*"
 	exit 1
 }
 
 abs_path() {
 	if [ "$MSYSTEM" ]; then
-		cd "$1" && pwd -W
+		cd -P "$1" && pwd -W
 	else
-		cd "$1" && pwd
+		cd -P "$1" && pwd
 	fi
+}
+
+# The run deletes in both directories, so neither may be a whole disk, or a
+# place that nobody named.
+own_dir() {
+	case "/$1/" in *[/\\]..[/\\]*) fail "'..' in the path $1" ;; esac
+	mkdir -p "$1"
+	DIR=$(abs_path "$1")
+	case "$DIR" in / | //* | ?:/) fail "$1 is the root of a file system" ;; esac
 }
 
 # Every call of git. A hook or a replacement object puts other files under the
@@ -75,19 +89,17 @@ set_git_cfg() {
 	add_refspec '+refs/pull/*/merge:refs/remotes/origin/pull/*/merge'
 }
 
+# guess_repo <the directory with the config>: stops at a repository that is not
+# ours, or that has a link in it: git would write through it into another one.
 guess_repo() {
-	GURL=$(git config --get remote.origin.url)
-	if [ "$URL" != "$GURL" ]; then
-		[ "$URL" ] && echo "Error: repo mismatch $URL vs $GURL" && exit 1
-		URL=$GURL
-	fi
-	set_git_cfg
+	[ ! -f "$1" ] && [ -z "$(find "$1" -name hooks -prune -o -type l -print 2>/dev/null)" ] ||
+		fail "$1 is a file, or has a symlink in it"
+	GURL=$(git config --file "$1/config" remote.origin.url) || true
+	URL=${URL:-$GURL}
+	[ "${GURL:-$URL}" = "$URL" ] || fail "repo mismatch $URL vs $GURL"
 }
 
 clone_ref_repo() {
-	[ -z "$URL" ] && echo Error: repo not defined && usage
-	[ -z "$REF_DIR" ] && echo Error: reference dir required to clone && usage
-	mkdir -p "$REF_DIR"
 	cd "$REF_DIR"
 	git init --bare
 	git remote add origin "$URL"
@@ -97,48 +109,34 @@ clone_ref_repo() {
 }
 
 update_ref_repo() {
-	[ -z "$REF_DIR" ] && echo Error: reference dir required to update && usage
 	cd "$REF_DIR"
-	guess_repo
+	set_git_cfg
 	gitm -c gc.auto=0 fetch --prune --prune-tags --tags --force
 	cd - > /dev/null
 }
 
 clone_target_repo() {
-	[ -z "$URL" ] && echo Error: repo not defined && usage
-	[ -z "$REF_DIR" ] && echo Error: reference dir required to clone && usage
-	[ -z "$TARGET_DIR" ] && echo Error: target dir required to clone && usage
-	ABS_REF_DIR=$(abs_path "$REF_DIR")
-	mkdir -p "$TARGET_DIR"
 	cd "$TARGET_DIR"
 	git init
 	git remote add origin "$URL"
 	set_git_cfg
-	echo "$ABS_REF_DIR"/objects > .git/objects/info/alternates
+	echo "$REF_DIR"/objects > .git/objects/info/alternates
 	gitm fetch --prune --prune-tags --tags --force
 	cd - > /dev/null
 }
 
 update_target_repo() {
-	[ -z "$TARGET_DIR" ] && echo Error: target dir required to update && usage
-	[ "$REF_DIR" ] && ABS_REF_DIR=$(abs_path "$REF_DIR")
-	SAVPWD=$PWD
 	cd "$TARGET_DIR"
-	guess_repo
+	set_git_cfg
 	if [ -s .git/objects/info/alternates ]; then
-		GREF_DIR=$(dirname `cat .git/objects/info/alternates`)
-		if [ "$ABS_REF_DIR" != "$GREF_DIR" ]; then
-			[ "$REF_DIR" ] && echo Error: ref-dir mismatch $ABS_REF_DIR vs $GREF_DIR && exit 1
-			REF_DIR=$GREF_DIR
-			update_ref_repo
-		fi
+		GREF_DIR=$(dirname "$(cat .git/objects/info/alternates)")
+		[ "$REF_DIR" = "$GREF_DIR" ] || fail "ref-dir mismatch $REF_DIR vs $GREF_DIR"
 	fi
 	gitm fetch --prune --prune-tags --tags --force --recurse-submodules=no
-	cd "$SAVPWD"
+	cd - > /dev/null
 }
 
 clean() {
-	[ -z "$TARGET_DIR" ] && echo Error: target dir required to clean && usage
 	cd "$TARGET_DIR"
 
 	git merge --abort  >/dev/null 2>&1 || true
@@ -170,8 +168,6 @@ EOF
 }
 
 checkout() {
-	[ -z "$TARGET_DIR" ] && echo Error: target dir required to checkout && usage
-	[ -z "$TARGET_REF" ] && echo Error: target ref required to checkout && usage
 	cd "$TARGET_DIR"
 	if [ "$(git branch --remotes --list origin/$TARGET_REF)" ]; then
 		git checkout -B $TARGET_REF origin/$TARGET_REF
@@ -231,9 +227,27 @@ done
 
 [ "$URL" ] && [ "$URL" = "${URL%.git}" ] && URL=$URL.git
 
-if [ -z "$REF_DIR" ]; then
-	:
-elif [ -d "$REF_DIR" ]; then
+# Every check comes before the first change in either directory.
+[ -z "$REF_DIR" ] && echo Error: reference dir required && usage
+[ "$TARGET_REF" ] && [ -z "$TARGET_DIR" ] && echo Error: target dir required to checkout && usage
+own_dir "$REF_DIR"
+REF_DIR=$DIR
+guess_repo "$REF_DIR"
+[ -z "$URL" ] && echo Error: repo not defined && usage
+[ -d "$REF_DIR/refs" ] || [ -d "$REF_DIR/objects" ] || [ -z "$(ls -A "$REF_DIR")" ] ||
+	fail "$REF_DIR has files and is no common repository"
+if [ "$TARGET_DIR" ]; then
+	own_dir "$TARGET_DIR"
+	TARGET_DIR=$DIR
+	case "$REF_DIR/" in "$TARGET_DIR/"*) fail "$REF_DIR is in $TARGET_DIR" ;; esac
+	case "$TARGET_DIR/" in "$REF_DIR/"*) fail "$TARGET_DIR is in $REF_DIR" ;; esac
+	guess_repo "$TARGET_DIR/.git"
+	[ -e "$TARGET_DIR/.git" ] || [ ! -e "$TARGET_DIR/HEAD" ] || fail "$TARGET_DIR is a bare repository"
+fi
+# One run at a time uses the two, so a lock is one that a dead run left.
+find "$REF_DIR" ${TARGET_DIR:+"$TARGET_DIR/.git"} -name '*.lock' -type f -delete 2>/dev/null || true
+
+if [ "$(ls -A "$REF_DIR")" ]; then
 	update_ref_repo
 else
 	clone_ref_repo
@@ -241,7 +255,7 @@ fi
 
 if [ -z "$TARGET_DIR" ]; then
 	:
-elif [ -d "$TARGET_DIR" ]; then
+elif [ -d "$TARGET_DIR/.git" ]; then
 	update_target_repo
 	[ "$CLEAN" ] && clean
 else
