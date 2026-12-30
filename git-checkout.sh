@@ -149,7 +149,7 @@ guess_repo() {
 # 'git init' makes a new repository, and in one that is there it brings back a
 # HEAD or a directory that was lost. The objects stay.
 update_ref_repo() {
-	cd "$REF_DIR"
+	cd "$1"
 	git init --bare
 	set_git_cfg .
 	fetch -c gc.auto=0
@@ -161,7 +161,8 @@ update_target_repo() {
 	git init
 	set_git_cfg .git
 	echo "$REF_DIR"/objects > .git/objects/info/alternates
-	fetch
+	# The code says that not this machine, but the origin has failed.
+	fetch || exit 2
 	cd - > /dev/null
 }
 
@@ -234,6 +235,23 @@ attempt() {
 	set -e
 }
 
+# Puts a new clone in the place of the common repository, once in a run. It is
+# made beside the old one, which stays when the clone fails.
+replace_ref_repo() {
+	[ -z "$REPLACED" ] || fail "the new clone in $REF_DIR is damaged too"
+	REPLACED=yes
+	echo "Repair: a new clone for $REF_DIR"
+	mkdir "$REF_DIR.new-clone"
+	attempt update_ref_repo "$REF_DIR.new-clone"
+	if [ "$RESULT" != 0 ]; then
+		rm -rf "$REF_DIR.new-clone"
+		fail "no new clone, $REF_DIR stays as it was"
+	fi
+	mv "$REF_DIR" "$REF_DIR.old-clone"
+	mv "$REF_DIR.new-clone" "$REF_DIR"
+	rm -rf "$REF_DIR.old-clone"
+}
+
 
 [ $# -eq 0 ] && usage
 
@@ -302,10 +320,13 @@ if [ "$TARGET_DIR" ]; then
 	guess_repo "$TARGET_DIR/.git"
 	[ -e "$TARGET_DIR/.git" ] || [ ! -e "$TARGET_DIR/HEAD" ] || fail "$TARGET_DIR is a bare repository"
 fi
-# One run at a time uses the two, so a lock is one that a dead run left.
+# One run at a time uses the two, so these are what a dead run left.
+rm -rf "$REF_DIR.new-clone" "$REF_DIR.old-clone"
 find "$REF_DIR" ${TARGET_DIR:+"$TARGET_DIR/.git"} -name '*.lock' -type f -delete 2>/dev/null || true
 
-update_ref_repo
+REPLACED=
+attempt update_ref_repo "$REF_DIR"
+[ "$RESULT" = 0 ] || replace_ref_repo
 [ "$TARGET_REF" ] && resolve_ref
 [ "$TARGET_DIR" ] || exit 0
 attempt target_steps
@@ -315,4 +336,12 @@ attempt target_steps
 echo "Repair: a new .git in $TARGET_DIR"
 rm -rf "$TARGET_DIR/.git"
 attempt target_steps
+[ "$RESULT" = 0 ] && exit 0
+
+# The objects of the commit, read from the common repository. 'git rev-list'
+# says exit 0 for an empty object file, but it does print an error.
+if [ "$TARGET_REF" ] && [ "$(git -C "$REF_DIR" rev-list --objects --verify-objects --no-walk "$WANT" 2>&1 > /dev/null)" ]; then
+	replace_ref_repo
+	attempt target_steps
+fi
 exit $RESULT
