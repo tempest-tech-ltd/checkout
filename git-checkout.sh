@@ -242,15 +242,15 @@ replace_ref_repo() {
 	[ -z "$REPLACED" ] || fail "the new clone in $REF_DIR is damaged too"
 	REPLACED=yes
 	echo "Repair: a new clone for $REF_DIR"
-	mkdir "$REF_DIR.new-clone"
-	attempt update_ref_repo "$REF_DIR.new-clone"
-	if [ "$RESULT" != 0 ]; then
-		rm -rf "$REF_DIR.new-clone"
+	NEW=$(mktemp -d "$REF_DIR.XXXXXX")
+	mkdir "$NEW/new"
+	attempt update_ref_repo "$NEW/new"
+	if [ "$RESULT" != 0 ] || ! mv "$REF_DIR" "$NEW/old"; then
+		rm -rf "$NEW"
 		fail "no new clone, $REF_DIR stays as it was"
 	fi
-	mv "$REF_DIR" "$REF_DIR.old-clone"
-	mv "$REF_DIR.new-clone" "$REF_DIR"
-	rm -rf "$REF_DIR.old-clone"
+	mv "$NEW/new" "$REF_DIR"
+	rm -rf "$NEW"
 }
 
 
@@ -321,8 +321,7 @@ if [ "$TARGET_DIR" ]; then
 	guess_repo "$TARGET_DIR/.git"
 	[ -e "$TARGET_DIR/.git" ] || [ ! -e "$TARGET_DIR/HEAD" ] || fail "$TARGET_DIR is a bare repository"
 fi
-# One run at a time uses the two, so these are what a dead run left.
-rm -rf "$REF_DIR.new-clone" "$REF_DIR.old-clone"
+# One run at a time uses the two, so a lock is one that a dead run left.
 find "$REF_DIR" ${TARGET_DIR:+"$TARGET_DIR/.git"} -name '*.lock' -type f -delete 2>/dev/null || true
 
 REPLACED=

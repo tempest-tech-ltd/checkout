@@ -60,9 +60,11 @@ The step then repairs it. Each repair is done once in a run.
   were not pushed are lost. All tracked files are written again, so the next
   build can take longer.
 - **The common repository cannot be updated, or an object of the wanted commit
-  does not read:** a new one is cloned beside it, as `<common-path>.new-clone`,
-  and takes its place when it is complete. This is a full download, and the disk
-  needs room for both. If the clone fails, the old one stays and the step fails.
+  does not read:** a new one is cloned beside it and takes its place when it is
+  complete. This is a full download, and the disk needs room for both. If the
+  clone fails, the old one stays and the step fails. A job that is killed at that
+  moment can leave a directory `<common-path>.XXXXXX`, with six other characters
+  at the end. No later run deletes it. Do it by hand when no job is running.
 - **The checkout still fails, and the remote answers:** everything in `path` is
   deleted, also with `clean: false`, and checked out again. Build output is lost.
   The cause can be outside the checkout, a full disk or a git filter that fails.
