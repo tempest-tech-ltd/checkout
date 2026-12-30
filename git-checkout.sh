@@ -16,8 +16,8 @@ abs_path() {
 }
 
 gitm() {
-	local retries=5
-	local delay=2
+	local retries=${GIT_FETCH_RETRIES:-5}
+	local delay=${GIT_FETCH_DELAY:-2}
 	local count=0
 	while [ $count -lt $retries ]; do
 		if git "$@"; then
